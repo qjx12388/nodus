@@ -1,26 +1,34 @@
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use crossterm::event::{Event as TermEvent, EventStream, KeyCode, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size as term_size};
+use futures::StreamExt;
 use nodus_core::{
-    compute_sha256_fingerprint, extract_variables, render_snippet, EffectiveHostConfig, Host,
-    HostGroup, KeyAlgorithm, ProtocolKind, Snippet, SshKeyRecord, VaultEntity,
+    extract_variables, render_snippet, EffectiveHostConfig, Host, HostGroup, KeyAlgorithm,
+    KnownHost, PortForwardKind, PortForwardRule, ProtocolKind, Snippet, VaultEntity,
 };
 use nodus_crypto::{KdfParams, RecoveryKey};
+use nodus_mosh::{bootstrap_mosh, MoshSession};
+use nodus_serial::{list_serial_ports, open_serial};
+use nodus_sftp::{ConflictPolicy, SftpClient, TransferQueue};
+use nodus_ssh::{
+    deploy_public_key, generate_keypair, AcceptUnknownOnceVerifier, AuthPrompter, SshConnection,
+    TunnelManager,
+};
+use nodus_telnet::TelnetSession;
+use nodus_terminal::{LocalPtySession, SessionRecorder};
 use nodus_vault::{
     export_vault_backup, import_vault_backup,
     importers::{
         putty::import_ppk_key,
         ssh_config::{export_ssh_config, import_ssh_config_str},
     },
-    VaultStore,
-};
-use ssh_key::{
-    encoding::Encode,
-    getrandom::SysRng,
-    rand_core::UnwrapErr,
-    Algorithm, EcdsaCurve, LineEnding, PrivateKey,
+    OpaqueAuthHandle, VaultStore,
 };
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -55,6 +63,26 @@ enum Commands {
     Snippet {
         #[command(subcommand)]
         cmd: SnippetCmd,
+    },
+    Connect {
+        /// Saved host label, UUID, `local`, or `user@host[:port]`
+        target: String,
+        /// Optional log directory for plain + asciicast v2 (.cast) recording
+        #[arg(long)]
+        record_dir: Option<PathBuf>,
+    },
+    Sftp {
+        target: String,
+        #[command(subcommand)]
+        cmd: SftpCmd,
+    },
+    Tunnel {
+        #[command(subcommand)]
+        cmd: TunnelCmd,
+    },
+    Serial {
+        #[command(subcommand)]
+        cmd: SerialCmd,
     },
 }
 
@@ -154,6 +182,10 @@ enum KeyCmd {
         #[arg(long)]
         passphrase: Option<String>,
     },
+    Deploy {
+        key_label: String,
+        host_target: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -171,6 +203,84 @@ enum SnippetCmd {
         #[arg(long = "var", value_name = "KEY=VAL")]
         vars: Vec<String>,
     },
+    Run {
+        name: String,
+        #[arg(long = "host")]
+        hosts: Vec<String>,
+        #[arg(long)]
+        group: Option<String>,
+        #[arg(long = "var", value_name = "KEY=VAL")]
+        vars: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SftpCmd {
+    Ls {
+        #[arg(default_value = ".")]
+        path: String,
+    },
+    Get {
+        remote_path: String,
+        local_path: PathBuf,
+    },
+    Put {
+        local_path: PathBuf,
+        remote_path: String,
+    },
+    Rm {
+        remote_path: String,
+    },
+    Chmod {
+        mode: String,
+        remote_path: String,
+    },
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum CliTunnelKind {
+    Local,
+    Remote,
+    Dynamic,
+}
+
+#[derive(Subcommand)]
+enum TunnelCmd {
+    Ls,
+    Add {
+        label: String,
+        host: String,
+        #[arg(long, value_enum, default_value_t = CliTunnelKind::Local)]
+        kind: CliTunnelKind,
+        #[arg(long, default_value = "127.0.0.1")]
+        bind_addr: String,
+        #[arg(long)]
+        bind_port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        target_host: String,
+        #[arg(long, default_value_t = 0)]
+        target_port: u16,
+    },
+    Up {
+        label: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SerialCmd {
+    Ports,
+}
+
+struct CliPrompter;
+
+#[async_trait::async_trait]
+impl AuthPrompter for CliPrompter {
+    async fn prompt_password(&self, user: &str, host: &str) -> Option<String> {
+        eprint!("{user}@{host}'s password: ");
+        let mut s = String::new();
+        std::io::stdin().read_line(&mut s).ok()?;
+        Some(s.trim_end_matches(['\r', '\n']).to_string())
+    }
 }
 
 fn default_db_path() -> PathBuf {
@@ -215,7 +325,119 @@ fn find_host_by_label_or_id(store: &VaultStore, vid: Uuid, target: &str) -> Resu
         .ok_or_else(|| anyhow!("host '{target}' not found"))
 }
 
-fn main() -> Result<()> {
+fn resolve_jump_chain_handles(
+    store: &VaultStore,
+    vid: Uuid,
+    host_id: Uuid,
+) -> Result<Vec<OpaqueAuthHandle>> {
+    let target_handle = store.resolve_auth_handle(vid, host_id)?;
+    let mut chain = Vec::with_capacity(target_handle.host.jump_chain.len() + 1);
+    for hop in &target_handle.host.jump_chain {
+        chain.push(store.resolve_auth_handle(vid, hop.host_id)?);
+    }
+    chain.push(target_handle);
+    Ok(chain)
+}
+
+async fn connect_ssh_for_host(
+    store: &VaultStore,
+    vid: Uuid,
+    target: &str,
+) -> Result<(Host, Arc<SshConnection>)> {
+    let host = find_host_by_label_or_id(store, vid, target)?;
+    let chain = resolve_jump_chain_handles(store, vid, host.id)?;
+    let khs: Arc<RwLock<Vec<KnownHost>>> = Arc::new(RwLock::new(store.list_known_hosts(vid)?));
+    let conn = SshConnection::connect_chain(
+        &chain,
+        khs,
+        Arc::new(AcceptUnknownOnceVerifier),
+        &CliPrompter,
+    )
+    .await?;
+    Ok((host, Arc::new(conn)))
+}
+
+struct RawTermGuard;
+impl Drop for RawTermGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+    }
+}
+
+fn key_event_to_bytes(ev: crossterm::event::KeyEvent) -> Option<Vec<u8>> {
+    match ev.code {
+        KeyCode::Char(c) => {
+            if ev.modifiers.contains(KeyModifiers::CONTROL) && c.is_ascii_alphabetic() {
+                Some(vec![(c.to_ascii_lowercase() as u8) - b'a' + 1])
+            } else {
+                let mut b = [0u8; 4];
+                Some(c.encode_utf8(&mut b).as_bytes().to_vec())
+            }
+        }
+        KeyCode::Enter => Some(b"\r".to_vec()),
+        KeyCode::Backspace => Some(vec![0x7f]),
+        KeyCode::Tab => Some(b"\t".to_vec()),
+        KeyCode::Esc => Some(vec![0x1b]),
+        KeyCode::Up => Some(b"\x1b[A".to_vec()),
+        KeyCode::Down => Some(b"\x1b[B".to_vec()),
+        KeyCode::Right => Some(b"\x1b[C".to_vec()),
+        KeyCode::Left => Some(b"\x1b[D".to_vec()),
+        _ => None,
+    }
+}
+
+async fn run_raw_tty_bridge(
+    mut rx_output: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    send_input: impl Fn(Vec<u8>),
+    on_resize: impl Fn(u16, u16),
+    mut recorder: Option<SessionRecorder>,
+) -> Result<()> {
+    enable_raw_mode()?;
+    let _guard = RawTermGuard;
+    let mut events = EventStream::new();
+    let mut stdout = std::io::stdout();
+
+    loop {
+        tokio::select! {
+            out = rx_output.recv() => {
+                match out {
+                    Some(bytes) => {
+                        if let Some(rec) = recorder.as_mut() {
+                            let _ = rec.record_output(&bytes);
+                        }
+                        stdout.write_all(&bytes)?;
+                        stdout.flush()?;
+                    }
+                    None => break,
+                }
+            }
+            ev = events.next() => {
+                match ev {
+                    Some(Ok(TermEvent::Key(k))) => {
+                        if let Some(bytes) = key_event_to_bytes(k) {
+                            if let Some(rec) = recorder.as_mut() {
+                                let _ = rec.record_input(&bytes);
+                            }
+                            send_input(bytes);
+                        }
+                    }
+                    Some(Ok(TermEvent::Resize(c, r))) => {
+                        on_resize(c, r);
+                    }
+                    None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some(mut rec) = recorder {
+        let _ = rec.flush();
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
     let cli = Cli::parse();
     let db_path = cli.db.clone().unwrap_or_else(default_db_path);
 
@@ -362,41 +584,15 @@ fn main() -> Result<()> {
                     }
                 }
                 KeyCmd::Gen { label, alg } => {
-                    let (ssh_alg, key_alg) = match alg {
-                        CliKeyAlg::Ed25519 => (Algorithm::Ed25519, KeyAlgorithm::Ed25519),
-                        CliKeyAlg::EcdsaP256 => (
-                            Algorithm::Ecdsa { curve: EcdsaCurve::NistP256 },
-                            KeyAlgorithm::EcdsaP256,
-                        ),
-                        CliKeyAlg::EcdsaP384 => (
-                            Algorithm::Ecdsa { curve: EcdsaCurve::NistP384 },
-                            KeyAlgorithm::EcdsaP384,
-                        ),
-                        CliKeyAlg::Rsa => (Algorithm::Rsa { hash: None }, KeyAlgorithm::Rsa),
+                    let key_alg = match alg {
+                        CliKeyAlg::Ed25519 => KeyAlgorithm::Ed25519,
+                        CliKeyAlg::EcdsaP256 => KeyAlgorithm::EcdsaP256,
+                        CliKeyAlg::EcdsaP384 => KeyAlgorithm::EcdsaP384,
+                        CliKeyAlg::Rsa => KeyAlgorithm::Rsa,
                     };
-                    let mut rng = UnwrapErr(SysRng);
-                    let priv_key = PrivateKey::random(&mut rng, ssh_alg)?;
-                    let pub_openssh = priv_key.public_key().to_openssh()?;
-                    let pem = priv_key.to_openssh(LineEnding::LF)?;
-                    let mut wire = Vec::new();
-                    let _ = priv_key.public_key().key_data().encode(&mut wire);
-                    let fp = compute_sha256_fingerprint(&wire);
                     let hlc = store.next_hlc()?;
-                    let rec = SshKeyRecord {
-                        id: Uuid::now_v7(),
-                        vault_id: vid,
-                        label: label.clone(),
-                        algorithm: key_alg,
-                        public_key_openssh: pub_openssh,
-                        private_key_openssh: Some(pem.to_string()),
-                        passphrase: None,
-                        certificate_openssh: None,
-                        fido2_application: None,
-                        fingerprint_sha256: fp.clone(),
-                        tags: vec![],
-                        updated_hlc: hlc,
-                        deleted: false,
-                    };
+                    let rec = generate_keypair(vid, label, key_alg, None, hlc)?;
+                    let fp = rec.fingerprint_sha256.clone();
                     let id = rec.id;
                     store.put_entity(VaultEntity::SshKey(rec))?;
                     println!("Generated key '{label}' ({id}) {fp}");
@@ -409,6 +605,16 @@ fn main() -> Result<()> {
                     let id = rec.id;
                     store.put_entity(VaultEntity::SshKey(rec))?;
                     println!("Imported PPK key '{label}' ({id}) {fp}");
+                }
+                KeyCmd::Deploy { key_label, host_target } => {
+                    let key = store
+                        .list_keys(vid)?
+                        .into_iter()
+                        .find(|k| k.label == *key_label)
+                        .ok_or_else(|| anyhow!("key '{key_label}' not found"))?;
+                    let (_, conn) = connect_ssh_for_host(&store, vid, host_target).await?;
+                    deploy_public_key(&conn, &key.public_key_openssh).await?;
+                    println!("Deployed public key '{}' to '{}'", key.label, host_target);
                 }
             }
         }
@@ -449,19 +655,311 @@ fn main() -> Result<()> {
                         .into_iter()
                         .find(|s| s.name == *name)
                         .ok_or_else(|| anyhow!("snippet '{name}' not found"))?;
-                    let mut map = BTreeMap::new();
-                    for kv in vars {
-                        let (k, v) = kv
-                            .split_once('=')
-                            .ok_or_else(|| anyhow!("invalid --var '{kv}', expected KEY=VAL"))?;
-                        map.insert(k.to_string(), v.to_string());
-                    }
+                    let map = parse_var_map(vars)?;
                     let rendered = render_snippet(&snip.script, &map)?;
                     print!("{rendered}");
                 }
+                SnippetCmd::Run { name, hosts, group, vars } => {
+                    let snip = store
+                        .list_snippets(vid)?
+                        .into_iter()
+                        .find(|s| s.name == *name)
+                        .ok_or_else(|| anyhow!("snippet '{name}' not found"))?;
+                    let map = parse_var_map(vars)?;
+                    let rendered = render_snippet(&snip.script, &map)?;
+
+                    let all_hosts = store.list_hosts(vid)?;
+                    let groups = store.list_groups(vid)?;
+                    let group_id = group.as_ref().and_then(|gn| {
+                        groups.iter().find(|g| g.name == *gn).map(|g| g.id)
+                    });
+
+                    let mut target_hosts = Vec::new();
+                    for h in &all_hosts {
+                        if hosts.iter().any(|t| t == &h.label || t == &h.id.to_string())
+                            || group_id.is_some_and(|gid| h.group_id == Some(gid))
+                        {
+                            target_hosts.push(h.clone());
+                        }
+                    }
+                    if target_hosts.is_empty() {
+                        bail!("no matching hosts found");
+                    }
+
+                    let khs: Arc<RwLock<Vec<KnownHost>>> =
+                        Arc::new(RwLock::new(store.list_known_hosts(vid)?));
+                    let mut handles = Vec::new();
+                    for h in target_hosts {
+                        let chain = resolve_jump_chain_handles(&store, vid, h.id)?;
+                        let kh_clone = Arc::clone(&khs);
+                        let cmd = rendered.clone();
+                        let label = h.label.clone();
+                        handles.push(tokio::spawn(async move {
+                            let conn = SshConnection::connect_chain(
+                                &chain,
+                                kh_clone,
+                                Arc::new(AcceptUnknownOnceVerifier),
+                                &CliPrompter,
+                            )
+                            .await?;
+                            let out = conn.exec_command(&cmd, &BTreeMap::new()).await?;
+                            Ok::<(String, nodus_ssh::ExecOutput), anyhow::Error>((label, out))
+                        }));
+                    }
+                    for j in handles {
+                        let (label, out) = j.await??;
+                        println!("=== [{label}] (exit={:?}) ===", out.exit_code);
+                        print!("{}", String::from_utf8_lossy(&out.stdout));
+                        if !out.stderr.is_empty() {
+                            eprint!("{}", String::from_utf8_lossy(&out.stderr));
+                        }
+                    }
+                }
             }
         }
+        Commands::Connect { target, record_dir } => {
+            let (cols, rows) = term_size().unwrap_or((80, 24));
+            let recorder = match record_dir {
+                Some(dir) => Some(SessionRecorder::create(
+                    dir,
+                    Some(target.clone()),
+                    cols as usize,
+                    rows as usize,
+                )?),
+                None => None,
+            };
+
+            if target == "local" {
+                let pty = LocalPtySession::spawn(None, None, cols, rows, &BTreeMap::new())?;
+                let tx = pty.cmd_sender();
+                let tx2 = tx.clone();
+                run_raw_tty_bridge(
+                    pty.rx_output,
+                    move |b| {
+                        let _ = tx.send(nodus_terminal::PtyCmd::Input(b));
+                    },
+                    move |c, r| {
+                        let _ = tx2.send(nodus_terminal::PtyCmd::Resize { cols: c, rows: r });
+                    },
+                    recorder,
+                )
+                .await?;
+                return Ok(());
+            }
+
+            let store = open_and_unlock(&cli, &db_path)?;
+            let vid = store.personal_vault_id()?;
+            let host = find_host_by_label_or_id(&store, vid, target)?;
+
+            match host.protocol {
+                ProtocolKind::Local => {
+                    let pty = LocalPtySession::spawn(None, None, cols, rows, &host.env)?;
+                    let tx = pty.cmd_sender();
+                    let tx2 = tx.clone();
+                    run_raw_tty_bridge(
+                        pty.rx_output,
+                        move |b| {
+                            let _ = tx.send(nodus_terminal::PtyCmd::Input(b));
+                        },
+                        move |c, r| {
+                            let _ = tx2.send(nodus_terminal::PtyCmd::Resize { cols: c, rows: r });
+                        },
+                        recorder,
+                    )
+                    .await?;
+                }
+                ProtocolKind::Telnet => {
+                    let sess = TelnetSession::connect(&host.address, &host.telnet, cols, rows).await?;
+                    let tx = sess.cmd_sender();
+                    let tx2 = tx.clone();
+                    run_raw_tty_bridge(
+                        sess.rx_output,
+                        move |b| {
+                            let _ = tx.send(nodus_telnet::TelnetCmd::Data(b));
+                        },
+                        move |c, r| {
+                            let _ = tx2.send(nodus_telnet::TelnetCmd::Resize { cols: c, rows: r });
+                        },
+                        recorder,
+                    )
+                    .await?;
+                }
+                ProtocolKind::Serial => {
+                    let sess = open_serial(&host.serial)?;
+                    let tx = sess.cmd_sender();
+                    run_raw_tty_bridge(
+                        sess.rx_output,
+                        move |b| {
+                            let _ = tx.send(nodus_serial::SerialCmd::Input(b));
+                        },
+                        |_, _| {},
+                        recorder,
+                    )
+                    .await?;
+                }
+                ProtocolKind::Mosh => {
+                    let (_, conn) = connect_ssh_for_host(&store, vid, target).await?;
+                    let info = bootstrap_mosh(&conn, &host.mosh).await?;
+                    let sess = MoshSession::connect(info, host.mosh.predict_mode).await?;
+                    let tx = sess.cmd_sender();
+                    let tx2 = tx.clone();
+                    run_raw_tty_bridge(
+                        sess.rx_output,
+                        move |b| {
+                            let _ = tx.send(nodus_mosh::MoshCmd::Keystroke(b));
+                        },
+                        move |c, r| {
+                            let _ = tx2.send(nodus_mosh::MoshCmd::Resize {
+                                cols: c as u32,
+                                rows: r as u32,
+                            });
+                        },
+                        recorder,
+                    )
+                    .await?;
+                }
+                ProtocolKind::Ssh => {
+                    let (_, conn) = connect_ssh_for_host(&store, vid, target).await?;
+                    let shell = conn
+                        .open_shell("xterm-256color", cols as u32, rows as u32, None)
+                        .await?;
+                    let tx = shell.input_sender();
+                    let tx2 = tx.clone();
+                    run_raw_tty_bridge(
+                        shell.rx_output,
+                        move |b| {
+                            let _ = tx.send(nodus_ssh::ShellCommand::Input(b));
+                        },
+                        move |c, r| {
+                            let _ = tx2.send(nodus_ssh::ShellCommand::Resize {
+                                cols: c as u32,
+                                rows: r as u32,
+                            });
+                        },
+                        recorder,
+                    )
+                    .await?;
+                }
+            }
+        }
+        Commands::Sftp { target, cmd } => {
+            let store = open_and_unlock(&cli, &db_path)?;
+            let vid = store.personal_vault_id()?;
+            let (_, conn) = connect_ssh_for_host(&store, vid, target).await?;
+            let sftp = SftpClient::connect(conn).await?;
+            let queue = TransferQueue::new();
+            match cmd {
+                SftpCmd::Ls { path } => {
+                    for e in sftp.read_dir(path).await? {
+                        println!("{:?}\t{:o}\t{}\t{}", e.kind, e.permissions & 0o777, e.size, e.name);
+                    }
+                }
+                SftpCmd::Get { remote_path, local_path } => {
+                    let p = queue
+                        .download_file(&sftp, remote_path, local_path, true, ConflictPolicy::Overwrite, None)
+                        .await?;
+                    println!("Downloaded {} bytes -> {}", p.bytes_done, p.destination);
+                }
+                SftpCmd::Put { local_path, remote_path } => {
+                    let p = queue
+                        .upload_file(&sftp, local_path, remote_path, true, ConflictPolicy::Overwrite, None)
+                        .await?;
+                    println!("Uploaded {} bytes -> {}", p.bytes_done, p.destination);
+                }
+                SftpCmd::Rm { remote_path } => {
+                    sftp.remove_recursive(remote_path).await?;
+                    println!("Removed {remote_path}");
+                }
+                SftpCmd::Chmod { mode, remote_path } => {
+                    let parsed = u32::from_str_radix(mode.trim_start_matches("0o"), 8)?;
+                    sftp.chmod(remote_path, parsed).await?;
+                    println!("chmod {mode} {remote_path}");
+                }
+            }
+        }
+        Commands::Tunnel { cmd } => {
+            let mut store = open_and_unlock(&cli, &db_path)?;
+            let vid = store.personal_vault_id()?;
+            match cmd {
+                TunnelCmd::Ls => {
+                    for t in store.list_tunnels(vid)? {
+                        println!(
+                            "{}\t{}\t{:?}\t{}:{} -> {}:{}",
+                            t.id, t.label, t.kind, t.bind_address, t.bind_port, t.target_host, t.target_port
+                        );
+                    }
+                }
+                TunnelCmd::Add {
+                    label,
+                    host,
+                    kind,
+                    bind_addr,
+                    bind_port,
+                    target_host,
+                    target_port,
+                } => {
+                    let h = find_host_by_label_or_id(&store, vid, host)?;
+                    let hlc = store.next_hlc()?;
+                    let rule = PortForwardRule {
+                        id: Uuid::now_v7(),
+                        vault_id: vid,
+                        label: label.clone(),
+                        kind: match kind {
+                            CliTunnelKind::Local => PortForwardKind::Local,
+                            CliTunnelKind::Remote => PortForwardKind::Remote,
+                            CliTunnelKind::Dynamic => PortForwardKind::DynamicSocks,
+                        },
+                        host_id: h.id,
+                        bind_address: bind_addr.clone(),
+                        bind_port: *bind_port,
+                        target_host: target_host.clone(),
+                        target_port: *target_port,
+                        auto_start: false,
+                        tags: vec![],
+                        updated_hlc: hlc,
+                        deleted: false,
+                    };
+                    let id = rule.id;
+                    store.put_entity(VaultEntity::PortForward(rule))?;
+                    println!("Added tunnel '{label}' ({id})");
+                }
+                TunnelCmd::Up { label } => {
+                    let rule = store
+                        .list_tunnels(vid)?
+                        .into_iter()
+                        .find(|t| t.label == *label)
+                        .ok_or_else(|| anyhow!("tunnel '{label}' not found"))?;
+                    let host = store.get_host(vid, rule.host_id)?;
+                    let (_, conn) = connect_ssh_for_host(&store, vid, &host.label).await?;
+                    let tm = TunnelManager::new();
+                    let bound = tm.start_tunnel(rule, conn).await?;
+                    println!("Tunnel '{label}' listening on {bound} (Ctrl+C to stop)");
+                    tokio::signal::ctrl_c().await?;
+                }
+            }
+        }
+        Commands::Serial { cmd } => match cmd {
+            SerialCmd::Ports => {
+                for p in list_serial_ports()? {
+                    println!(
+                        "{}\t{}\tVID={:?} PID={:?}",
+                        p.port_name, p.description, p.vid, p.pid
+                    );
+                }
+            }
+        },
     }
 
     Ok(())
+}
+
+fn parse_var_map(vars: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for kv in vars {
+        let (k, v) = kv
+            .split_once('=')
+            .ok_or_else(|| anyhow!("invalid --var '{kv}', expected KEY=VAL"))?;
+        map.insert(k.to_string(), v.to_string());
+    }
+    Ok(map)
 }

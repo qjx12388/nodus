@@ -1,0 +1,24 @@
+[package]
+name = "nodus-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alacritty_terminal = { workspace = true }
+base64 = { workspace = true }
+bitflags = { workspace = true }
+chrono = { workspace = true }
+nodus-core = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+portable-pty = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3.20"

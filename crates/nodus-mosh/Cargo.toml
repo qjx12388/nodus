@@ -1,0 +1,19 @@
+[package]
+name = "nodus-mosh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes = "0.9"
+base64 = { workspace = true }
+bytes = { workspace = true }
+flate2 = "1.1"
+nodus-core = { workspace = true }
+nodus-ssh = { workspace = true }
+nodus-vault = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+zeroize = { workspace = true }

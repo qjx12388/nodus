@@ -1,0 +1,15 @@
+[package]
+name = "nodus-serial"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nodus-core = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+tokio-serial = { workspace = true }

@@ -1,0 +1,27 @@
+[package]
+name = "nodus-ssh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
+nodus-core = { workspace = true }
+nodus-vault = { workspace = true }
+russh = { workspace = true }
+serde = { workspace = true }
+ssh-key = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+nodus-crypto = { workspace = true }
+tempfile = "3.20"

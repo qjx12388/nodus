@@ -1,0 +1,11 @@
+[package]
+name = "nodus-telnet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nodus-core = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
