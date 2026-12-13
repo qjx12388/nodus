@@ -7,6 +7,7 @@ pub mod recorder;
 pub use engine::*;
 pub use error::*;
 pub use osc::*;
+#[allow(unused_imports)]
 pub use pty::*;
 pub use recorder::*;
 

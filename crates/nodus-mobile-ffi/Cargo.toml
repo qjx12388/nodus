@@ -1,0 +1,43 @@
+[package]
+name = "nodus-mobile-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+name = "nodus_mobile_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+nodus-core = { workspace = true }
+nodus-crypto = { workspace = true }
+nodus-vault = { workspace = true }
+nodus-ssh = { workspace = true }
+nodus-sftp = { workspace = true }
+nodus-mosh = { workspace = true }
+nodus-telnet = { workspace = true }
+nodus-terminal = { workspace = true }
+nodus-sync = { workspace = true }
+nodus-cloud = { workspace = true }
+nodus-ai = { workspace = true }
+
+tokio = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+uniffi = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3.20"

@@ -15,6 +15,7 @@ members = [
     "crates/nodus-server",
     "crates/nodus-cloud",
     "crates/nodus-ai",
+    "crates/nodus-mobile-ffi",
     "crates/nodus-cli",
     "apps/desktop",
 ]
