@@ -1,0 +1,41 @@
+# Cargo build outputs
+/target/
+**/target/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# Xcode / iOS
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcframework/
+DerivedData/
+build/
+
+# Android / Gradle
+apps/android/.gradle/
+apps/android/**/build/
+apps/android/app/src/main/jniLibs/
+apps/android/app/src/main/java/uniffi/
+apps/android/local.properties
+*.keystore
+*.jks
+*.apk
+*.aab
+
+# Local runtime databases & logs
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.cast
+*.nodusvault
+.env
+.env.*
+!.env.example

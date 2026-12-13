@@ -1,0 +1,80 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nodus-core",
+    "crates/nodus-crypto",
+    "crates/nodus-vault",
+    "crates/nodus-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "Apache-2.0 OR MIT"
+
+[workspace.dependencies]
+# Internal crates
+nodus-core = { path = "crates/nodus-core" }
+nodus-crypto = { path = "crates/nodus-crypto" }
+nodus-vault = { path = "crates/nodus-vault" }
+
+# Async & serialization
+tokio = { version = "1.45", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1.23", features = ["v4", "v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+bytes = "1.10"
+futures = "0.3"
+async-trait = "0.1"
+base64 = "0.22"
+bitflags = { version = "2.11", features = ["serde"] }
+hex = "0.4"
+regex = "1.11"
+
+# Cryptography (aligned on 2026 RustCrypto / Dalek 3.0 family)
+argon2 = { version = "0.6.0", features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize", "serde", "getrandom"] }
+ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pkcs8", "pem", "zeroize", "serde"] }
+hkdf = "0.13.0"
+hmac = "0.13.0"
+sha2 = "0.11.3"
+sha1 = "0.11"
+blake3 = "1.8.9"
+rand = "0.10.5"
+getrandom = { version = "0.4", features = ["sys_rng"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+totp-rs = { version = "6.0.0", features = ["gen_secret", "otpauth"] }
+
+# Storage (aligned on libsqlite3-sys 0.37.0)
+rusqlite = { version = "0.39.0", features = ["bundled", "chrono", "uuid"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite", "postgres", "chrono", "uuid", "migrate"] }
+
+# SSH / Keys / Protocols / Terminal
+ssh-key = { version = "0.7.0", features = ["crypto", "ed25519", "p256", "p384", "encryption", "getrandom", "ppk", "mldsa44-ed25519", "mldsa87-p384"] }
+russh = "0.66.1"
+russh-sftp = "4.0.0"
+russh-config = "0.65.3"
+alacritty_terminal = "0.26.0"
+portable-pty = "0.9.0"
+tokio-serial = "5.5.0"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+
+# Desktop UI (pinned to match gpui-component 0.13.0)
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui-component = "0.13.0"
+gpui-kit-assets = "0.13.0"
+
+# Server, CLI & Mobile FFI
+axum = { version = "0.8.9", features = ["ws", "macros"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "limit"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+crossterm = "0.29"
+uniffi = "0.33.0"
