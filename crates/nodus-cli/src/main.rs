@@ -3,10 +3,12 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use crossterm::event::{Event as TermEvent, EventStream, KeyCode, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size as term_size};
 use futures::StreamExt;
+use nodus_ai::{AiClient, AiProviderConfig, AutocompleteEngine, SecretRedactor};
+use nodus_cloud::{sync_integration_live, CloudEndpointOverrides};
 use nodus_core::{
-    extract_variables, render_snippet, EffectiveHostConfig, Host, HostGroup, KeyAlgorithm,
-    KnownHost, PortForwardKind, PortForwardRule, ProtocolKind, Snippet, Vault, VaultEntity,
-    VaultKind, VaultPermission, VaultRole,
+    extract_variables, render_snippet, CloudCredentials, CloudIntegration, EffectiveHostConfig,
+    Host, HostGroup, IpPreference, KeyAlgorithm, KnownHost, PortForwardKind, PortForwardRule,
+    ProtocolKind, Snippet, Vault, VaultEntity, VaultKind, VaultPermission, VaultRole,
 };
 use nodus_crypto::{
     create_vault_key_grant, rotate_vault_key, KdfParams, RecoveryKey, VaultKey, VaultMemberTarget,
@@ -117,6 +119,20 @@ enum Commands {
     Share {
         #[command(subcommand)]
         cmd: ShareCmd,
+    },
+    Cloud {
+        #[command(subcommand)]
+        cmd: CloudCmd,
+    },
+    Ai {
+        #[arg(long, env = "NODUS_AI_ENDPOINT", default_value = "http://localhost:11434")]
+        endpoint: String,
+        #[arg(long, env = "NODUS_AI_API_KEY", default_value = "")]
+        api_key: String,
+        #[arg(long, env = "NODUS_AI_MODEL", default_value = "llama3.2")]
+        model: String,
+        #[command(subcommand)]
+        cmd: AiCmd,
     },
 }
 
@@ -353,6 +369,49 @@ enum ShareCmd {
         join_code: String,
         #[arg(long, default_value = "Guest")]
         name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CloudCmd {
+    Ls,
+    AddAws {
+        name: String,
+        #[arg(long, env = "AWS_ACCESS_KEY_ID")]
+        access_key: String,
+        #[arg(long, env = "AWS_SECRET_ACCESS_KEY")]
+        secret_key: String,
+        #[arg(long, default_value = "us-east-1")]
+        regions: String,
+        #[arg(long)]
+        lightsail: bool,
+    },
+    AddDo {
+        name: String,
+        #[arg(long, env = "DIGITALOCEAN_TOKEN")]
+        token: String,
+    },
+    Sync {
+        #[arg(long)]
+        integration_id: Option<Uuid>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AiCmd {
+    Suggest {
+        prefix: String,
+    },
+    Redact {
+        text: String,
+    },
+    Ask {
+        prompt: String,
+        #[arg(long, default_value = "Linux POSIX shell")]
+        os: String,
+    },
+    Explain {
+        excerpt: String,
     },
 }
 
@@ -1332,9 +1391,154 @@ async fn main() -> Result<()> {
                 }
             }
         },
+        Commands::Cloud { cmd } => {
+            let mut store = open_and_unlock(&cli, &db_path)?;
+            let vid = store.personal_vault_id()?;
+            match cmd {
+                CloudCmd::Ls => {
+                    for ci in store.list_cloud_integrations(vid)? {
+                        println!("{}\t{}\tlast_sync={:?}", ci.id, ci.name, ci.last_sync_at);
+                    }
+                }
+                CloudCmd::AddAws {
+                    name,
+                    access_key,
+                    secret_key,
+                    regions,
+                    lightsail,
+                } => {
+                    let hlc = store.next_hlc()?;
+                    let regs: Vec<String> = regions
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    let ci = CloudIntegration {
+                        id: Uuid::now_v7(),
+                        vault_id: vid,
+                        name: name.clone(),
+                        target_group_id: None,
+                        tag_filter: vec![],
+                        credentials: CloudCredentials::Aws {
+                            access_key_id: access_key.clone(),
+                            secret_access_key: secret_key.clone(),
+                            session_token: None,
+                            role_arn: None,
+                            regions: regs,
+                            ip_preference: IpPreference::PublicThenPrivate,
+                            include_lightsail: *lightsail,
+                        },
+                        default_identity_id: None,
+                        last_sync_at: None,
+                        updated_hlc: hlc,
+                        deleted: false,
+                    };
+                    let id = ci.id;
+                    store.put_entity(VaultEntity::CloudIntegration(ci))?;
+                    println!("Added AWS integration '{name}' ({id})");
+                }
+                CloudCmd::AddDo { name, token } => {
+                    let hlc = store.next_hlc()?;
+                    let ci = CloudIntegration {
+                        id: Uuid::now_v7(),
+                        vault_id: vid,
+                        name: name.clone(),
+                        target_group_id: None,
+                        tag_filter: vec![],
+                        credentials: CloudCredentials::DigitalOcean {
+                            api_token: token.clone(),
+                        },
+                        default_identity_id: None,
+                        last_sync_at: None,
+                        updated_hlc: hlc,
+                        deleted: false,
+                    };
+                    let id = ci.id;
+                    store.put_entity(VaultEntity::CloudIntegration(ci))?;
+                    println!("Added DigitalOcean integration '{name}' ({id})");
+                }
+                CloudCmd::Sync { integration_id } => {
+                    let all = store.list_cloud_integrations(vid)?;
+                    for mut ci in all {
+                        if integration_id.is_none_or(|id| id == ci.id) {
+                            let rep = sync_integration_live(
+                                &mut store,
+                                vid,
+                                &mut ci,
+                                &CloudEndpointOverrides::default(),
+                            )
+                            .await?;
+                            println!(
+                                "Synced '{}': created={} updated={} stale={}",
+                                ci.name, rep.created, rep.updated, rep.marked_stale
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Commands::Ai {
+            endpoint,
+            api_key,
+            model,
+            cmd,
+        } => match cmd {
+            AiCmd::Suggest { prefix } => {
+                let snippets = if VaultStore::is_initialized(&db_path) && cli.password.is_some() {
+                    let s = open_and_unlock(&cli, &db_path)?;
+                    let vid = s.personal_vault_id()?;
+                    s.list_snippets(vid).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                for s in AutocompleteEngine::suggest(prefix, &[], &snippets, 10) {
+                    println!(
+                        "{}\t# {}",
+                        s.command,
+                        s.description.as_deref().unwrap_or("")
+                    );
+                }
+            }
+            AiCmd::Redact { text } => {
+                let res = SecretRedactor::redact(text);
+                println!("redactions={}\n{}", res.redactions_count, res.text);
+            }
+            AiCmd::Ask { prompt, os } => {
+                let cfg = build_cli_ai_provider(endpoint, api_key, model);
+                let comp = AiClient::command_from_prompt(&cfg, os, prompt).await?;
+                println!("{}", comp.content);
+            }
+            AiCmd::Explain { excerpt } => {
+                let cfg = build_cli_ai_provider(endpoint, api_key, model);
+                let comp = AiClient::explain_error(&cfg, excerpt).await?;
+                println!("{}", comp.content);
+            }
+        },
     }
 
     Ok(())
+}
+
+fn build_cli_ai_provider(endpoint: &str, api_key: &str, model: &str) -> AiProviderConfig {
+    if endpoint.contains("11434") {
+        AiProviderConfig::Ollama {
+            endpoint: endpoint.to_string(),
+            model: model.to_string(),
+        }
+    } else if endpoint.contains("anthropic.com") {
+        AiProviderConfig::Anthropic {
+            endpoint: endpoint.to_string(),
+            api_key: api_key.to_string(),
+            model: model.to_string(),
+        }
+    } else {
+        AiProviderConfig::OpenAiCompatible {
+            endpoint: endpoint.to_string(),
+            api_key: api_key.to_string(),
+            model: model.to_string(),
+        }
+    }
 }
 
 fn parse_var_map(vars: &[String]) -> Result<BTreeMap<String, String>> {

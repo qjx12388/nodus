@@ -5085,6 +5085,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "nodus-ai"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures",
+ "nodus-core",
+ "nodus-sync",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "nodus-cli"
 version = "0.1.0"
 dependencies = [
@@ -5094,6 +5112,8 @@ dependencies = [
  "clap",
  "crossterm",
  "futures",
+ "nodus-ai",
+ "nodus-cloud",
  "nodus-core",
  "nodus-crypto",
  "nodus-mosh",
@@ -5111,6 +5131,29 @@ dependencies = [
  "tokio",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "nodus-cloud"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "hex",
+ "hmac 0.13.0",
+ "nodus-core",
+ "nodus-crypto",
+ "nodus-vault",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -5164,6 +5207,8 @@ dependencies = [
  "gpui-fast",
  "gpui-fast-platform",
  "gpui-kit-assets",
+ "nodus-ai",
+ "nodus-cloud",
  "nodus-core",
  "nodus-crypto",
  "nodus-mosh",

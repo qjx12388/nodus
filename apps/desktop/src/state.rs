@@ -26,7 +26,9 @@ use nodus_sync::{
     AuditEventRecord, HostShareEvent, LiveShareHost, LoginPayload, RegisterPayload, SyncClient,
     SyncEngine, TeamMember, TeamSummary, TotpEnrollInfo,
 };
-use nodus_core::{Vault, VaultKind, VaultRole};
+use nodus_ai::{AiClient, AiCompletion, AiProviderConfig, AutocompleteEngine, SecretRedactor};
+use nodus_cloud::{CloudEndpointOverrides, CloudSyncReport, sync_integration_live};
+use nodus_core::{CloudCredentials, CloudIntegration, IpPreference, Vault, VaultKind, VaultRole};
 use nodus_crypto::{create_vault_key_grant, rotate_vault_key, VaultKey, VaultMemberTarget};
 use nodus_telnet::{TelnetCmd, TelnetSession};
 use nodus_terminal::{
@@ -1768,6 +1770,208 @@ impl DesktopState {
         if let Some(w) = self.workspaces.get_mut(&ws_id) {
             w.live_share_spectators_only = spectators_only;
         }
+    }
+
+    pub fn list_cloud_integrations(&self) -> Vec<CloudIntegration> {
+        let Some(vid) = self.active_vault_id else {
+            return Vec::new();
+        };
+        self.store
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|s| s.list_cloud_integrations(vid).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn add_aws_cloud_integration(
+        &mut self,
+        name: String,
+        access_key_id: String,
+        secret_access_key: String,
+        regions: Vec<String>,
+        include_lightsail: bool,
+    ) -> Result<()> {
+        let vid = self
+            .active_vault_id
+            .ok_or_else(|| anyhow!("unlock vault first"))?;
+        let mut guard = self.store.lock().unwrap();
+        let store = guard.as_mut().ok_or_else(|| anyhow!("vault locked"))?;
+        let hlc = store.next_hlc()?;
+        let ci = CloudIntegration {
+            id: Uuid::now_v7(),
+            vault_id: vid,
+            name: name.clone(),
+            target_group_id: None,
+            tag_filter: vec![],
+            credentials: CloudCredentials::Aws {
+                access_key_id,
+                secret_access_key,
+                session_token: None,
+                role_arn: None,
+                regions: if regions.is_empty() {
+                    vec!["us-east-1".into()]
+                } else {
+                    regions
+                },
+                ip_preference: IpPreference::PublicThenPrivate,
+                include_lightsail,
+            },
+            default_identity_id: None,
+            last_sync_at: None,
+            updated_hlc: hlc,
+            deleted: false,
+        };
+        store.put_entity(VaultEntity::CloudIntegration(ci))?;
+        drop(guard);
+        self.last_notice = Some(format!("Added AWS cloud integration '{name}'"));
+        Ok(())
+    }
+
+    pub fn add_do_cloud_integration(&mut self, name: String, api_token: String) -> Result<()> {
+        let vid = self
+            .active_vault_id
+            .ok_or_else(|| anyhow!("unlock vault first"))?;
+        let mut guard = self.store.lock().unwrap();
+        let store = guard.as_mut().ok_or_else(|| anyhow!("vault locked"))?;
+        let hlc = store.next_hlc()?;
+        let ci = CloudIntegration {
+            id: Uuid::now_v7(),
+            vault_id: vid,
+            name: name.clone(),
+            target_group_id: None,
+            tag_filter: vec![],
+            credentials: CloudCredentials::DigitalOcean { api_token },
+            default_identity_id: None,
+            last_sync_at: None,
+            updated_hlc: hlc,
+            deleted: false,
+        };
+        store.put_entity(VaultEntity::CloudIntegration(ci))?;
+        drop(guard);
+        self.last_notice = Some(format!("Added DigitalOcean cloud integration '{name}'"));
+        Ok(())
+    }
+
+    pub fn sync_cloud_integration(&mut self, integration_id: Uuid) -> Result<CloudSyncReport> {
+        let vid = self
+            .active_vault_id
+            .ok_or_else(|| anyhow!("unlock vault first"))?;
+        let mut ci = self
+            .list_cloud_integrations()
+            .into_iter()
+            .find(|c| c.id == integration_id)
+            .ok_or_else(|| anyhow!("cloud integration not found"))?;
+        let mut guard = self.store.lock().unwrap();
+        let store = guard.as_mut().ok_or_else(|| anyhow!("vault locked"))?;
+        let rep = self.runtime.block_on(async {
+            sync_integration_live(store, vid, &mut ci, &CloudEndpointOverrides::default()).await
+        })?;
+        drop(guard);
+        self.last_notice = Some(format!(
+            "Cloud sync '{}': created={}, updated={}, stale={}",
+            ci.name, rep.created, rep.updated, rep.marked_stale
+        ));
+        Ok(rep)
+    }
+
+    pub fn record_terminal_command(&self, host_id: Option<Uuid>, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (Some(vid), Some(hid)) = (self.active_vault_id, host_id) else {
+            return;
+        };
+        if let Some(store) = self.store.lock().unwrap().as_ref()
+            && store.is_unlocked()
+        {
+            let _ = store.record_host_command(vid, hid, trimmed);
+        }
+    }
+
+    pub fn autocomplete_ghost(&self, host_id: Option<Uuid>, prefix: &str) -> Option<String> {
+        let vid = self.active_vault_id;
+        let (history, snippets) = {
+            let guard = self.store.lock().unwrap();
+            match (guard.as_ref(), vid) {
+                (Some(store), Some(v)) if store.is_unlocked() => (
+                    host_id
+                        .and_then(|h| store.list_host_commands(v, h, 50).ok())
+                        .unwrap_or_default(),
+                    store.list_snippets(v).unwrap_or_default(),
+                ),
+                _ => (Vec::new(), Vec::new()),
+            }
+        };
+        AutocompleteEngine::ghost_suffix(prefix, &history, &snippets)
+    }
+
+    pub fn resolve_ai_provider(&self) -> Result<AiProviderConfig> {
+        let api_key = std::env::var("NODUS_AI_API_KEY")
+            .ok()
+            .or_else(|| {
+                self.secret_store
+                    .get_secret("nodus.ai.api_key")
+                    .ok()
+                    .flatten()
+                    .and_then(|z| String::from_utf8(z.to_vec()).ok())
+            })
+            .unwrap_or_default();
+        let ep = self.prefs.ai_endpoint.trim();
+        let model = if self.prefs.ai_model.trim().is_empty() {
+            "gpt-4o-mini".to_string()
+        } else {
+            self.prefs.ai_model.trim().to_string()
+        };
+        if ep.is_empty() {
+            if let Some(sc) = &self.sync_client
+                && let Some(sess) = sc.current_session()
+            {
+                return Ok(AiProviderConfig::NodusServerProxy {
+                    base_url: sc.base_url().to_string(),
+                    access_token: sess.access_token,
+                    team_id: self.selected_team_id,
+                    model,
+                });
+            }
+            return Err(anyhow!(
+                "Configure AI endpoint in Settings or sign in to a Nodus server"
+            ));
+        }
+        if ep.contains("11434") {
+            Ok(AiProviderConfig::Ollama {
+                endpoint: ep.to_string(),
+                model,
+            })
+        } else if ep.contains("anthropic.com") {
+            Ok(AiProviderConfig::Anthropic {
+                endpoint: ep.to_string(),
+                api_key,
+                model,
+            })
+        } else {
+            Ok(AiProviderConfig::OpenAiCompatible {
+                endpoint: ep.to_string(),
+                api_key,
+                model,
+            })
+        }
+    }
+
+    pub fn ai_command_from_prompt(&self, os_hint: &str, prompt: &str) -> Result<AiCompletion> {
+        let _ = SecretRedactor::redact(prompt);
+        let provider = self.resolve_ai_provider()?;
+        Ok(self.runtime.block_on(async {
+            AiClient::command_from_prompt(&provider, os_hint, prompt).await
+        })?)
+    }
+
+    pub fn ai_explain_error(&self, excerpt: &str) -> Result<AiCompletion> {
+        let provider = self.resolve_ai_provider()?;
+        Ok(self.runtime.block_on(async {
+            AiClient::explain_error(&provider, excerpt).await
+        })?)
     }
 }
 

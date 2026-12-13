@@ -22,6 +22,8 @@ nodus-serial = { workspace = true }
 nodus-sftp = { workspace = true }
 nodus-ssh = { workspace = true }
 nodus-sync = { workspace = true }
+nodus-cloud = { workspace = true }
+nodus-ai = { workspace = true }
 nodus-telnet = { workspace = true }
 nodus-terminal = { workspace = true }
 nodus-vault = { workspace = true }

@@ -13,6 +13,8 @@ members = [
     "crates/nodus-platform",
     "crates/nodus-sync",
     "crates/nodus-server",
+    "crates/nodus-cloud",
+    "crates/nodus-ai",
     "crates/nodus-cli",
     "apps/desktop",
 ]
@@ -37,6 +39,8 @@ nodus-terminal = { path = "crates/nodus-terminal" }
 nodus-platform = { path = "crates/nodus-platform" }
 nodus-sync = { path = "crates/nodus-sync" }
 nodus-server = { path = "crates/nodus-server" }
+nodus-cloud = { path = "crates/nodus-cloud" }
+nodus-ai = { path = "crates/nodus-ai" }
 
 # Async & serialization
 tokio = { version = "1.45", features = ["full"] }

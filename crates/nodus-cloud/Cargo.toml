@@ -1,0 +1,27 @@
+[package]
+name = "nodus-cloud"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nodus-core = { workspace = true }
+nodus-vault = { workspace = true }
+
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+reqwest = { workspace = true }
+url = "2.5"
+
+[dev-dependencies]
+axum = { workspace = true }
+nodus-crypto = { workspace = true }
+tempfile = "3.20"

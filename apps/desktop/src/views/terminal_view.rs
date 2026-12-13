@@ -13,7 +13,10 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
-use nodus_terminal::{CellStyleFlags, CursorStyleKind, KeyModifiers, ScrollbackMatch, TerminalGridSnapshot};
+use nodus_terminal::{
+    CellStyleFlags, CursorStyleKind, KeyModifiers, ScrollbackMatch, TerminalGridSnapshot,
+    TerminalKey,
+};
 use uuid::Uuid;
 
 use crate::state::{ConnectionStatus, DesktopState, LiveTerminalPane, gpui_key_to_terminal};
@@ -37,6 +40,11 @@ pub struct TerminalView {
     search_input: Entity<InputState>,
     search_matches: Vec<ScrollbackMatch>,
     selected_match: usize,
+    ai_open: bool,
+    ai_input: Entity<InputState>,
+    ai_output: Option<String>,
+    typed_line: String,
+    ghost_hint: Option<String>,
     dragging: bool,
     sel_anchor: Option<(usize, usize)>,
     sel_head: Option<(usize, usize)>,
@@ -63,6 +71,9 @@ impl TerminalView {
         let focus_handle = cx.focus_handle();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Regex search scrollback...")
+        });
+        let ai_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Ask AI for a shell command (secrets auto-redacted)...")
         });
         let sub_search = cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
@@ -93,6 +104,11 @@ impl TerminalView {
             search_input,
             search_matches: Vec::new(),
             selected_match: 0,
+            ai_open: false,
+            ai_input,
+            ai_output: None,
+            typed_line: String::new(),
+            ghost_hint: None,
             dragging: false,
             sel_anchor: None,
             sel_head: None,
@@ -111,6 +127,92 @@ impl TerminalView {
             self.focus_handle.focus(window, cx);
         }
         cx.notify();
+    }
+
+    pub fn toggle_ai_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai_open = !self.ai_open;
+        if self.ai_open {
+            self.ai_input.focus_handle(cx).focus(window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn run_ai_prompt(&mut self, cx: &mut Context<Self>) {
+        let prompt = self.ai_input.read(cx).value().trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        let res = self
+            .desktop_state
+            .lock()
+            .unwrap()
+            .ai_command_from_prompt("Linux/macOS POSIX shell", &prompt);
+        match res {
+            Ok(comp) => {
+                self.ai_output = Some(comp.content.trim().to_string());
+                self.notice = Some(format!("AI ready ({} redactions)", comp.redactions_applied));
+            }
+            Err(e) => {
+                self.notice = Some(format!("AI error: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn explain_terminal_error(&mut self, cx: &mut Context<Self>) {
+        let excerpt = self
+            .last_snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| {
+                s.lines
+                    .iter()
+                    .rev()
+                    .take(20)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .map(|r| {
+                        r.cells
+                            .iter()
+                            .map(|c| c.ch)
+                            .collect::<String>()
+                            .trim_end()
+                            .to_string()
+                    })
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        if excerpt.is_empty() {
+            self.notice = Some("No terminal output to explain".into());
+            cx.notify();
+            return;
+        }
+        let res = self.desktop_state.lock().unwrap().ai_explain_error(&excerpt);
+        self.ai_open = true;
+        match res {
+            Ok(comp) => {
+                self.ai_output = Some(comp.content);
+                self.notice = Some(format!("Explained ({} redactions)", comp.redactions_applied));
+            }
+            Err(e) => {
+                self.notice = Some(format!("AI error: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn accept_ghost(&mut self, cx: &mut Context<Self>) {
+        if let Some(hint) = self.ghost_hint.take() {
+            self.typed_line.push_str(&hint);
+            self.send_to_targets_or_self(hint.as_bytes());
+            cx.notify();
+        }
     }
 
     fn pixel_to_cell(&self, pos: gpui::Point<Pixels>) -> Option<(usize, usize)> {
@@ -300,6 +402,7 @@ impl Render for TerminalView {
             }
             _ => None,
         };
+        let ghost_for_canvas = self.ghost_hint.clone();
         let term_focus = self.focus_handle.clone();
 
         v_flex()
@@ -352,6 +455,25 @@ impl Render for TerminalView {
                                     })),
                             )
                             .child(
+                                Button::new(("term-ai", self.pane.pane_id.as_u128() as u64))
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::Bot)
+                                    .tooltip("AI Command Assistant (⌘I)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_ai_bar(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("term-explain", self.pane.pane_id.as_u128() as u64))
+                                    .ghost()
+                                    .compact()
+                                    .label("Explain Error")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.explain_terminal_error(cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new(("term-search", self.pane.pane_id.as_u128() as u64))
                                     .ghost()
                                     .compact()
@@ -363,6 +485,86 @@ impl Render for TerminalView {
                             ),
                     ),
             )
+            .when_some(self.ghost_hint.clone(), |el, hint| {
+                let typed = self.typed_line.clone();
+                el.child(
+                    h_flex()
+                        .px_2()
+                        .py_0p5()
+                        .gap_2()
+                        .items_center()
+                        .bg(cx.theme().sidebar)
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(div().text_xs().font_family("Menlo").child(format!("Autocomplete: {typed}{hint}")))
+                        .child(
+                            Button::new(("term-ac-accept", self.pane.pane_id.as_u128() as u64))
+                                .compact()
+                                .secondary()
+                                .label("Accept (⌥→)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.accept_ghost(cx);
+                                })),
+                        ),
+                )
+            })
+            .when(self.ai_open, |el| {
+                let ai_res = self.ai_output.clone();
+                el.child(
+                    v_flex()
+                        .px_2()
+                        .py_1p5()
+                        .gap_1p5()
+                        .bg(cx.theme().popover)
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().flex_1().child(Input::new(&self.ai_input)))
+                                .child(
+                                    Button::new(("term-ai-ask", self.pane.pane_id.as_u128() as u64))
+                                        .primary()
+                                        .compact()
+                                        .label("Generate")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_ai_prompt(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("term-ai-close", self.pane.pane_id.as_u128() as u64))
+                                        .ghost()
+                                        .compact()
+                                        .icon(IconName::X)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_ai_bar(window, cx);
+                                        })),
+                                ),
+                        )
+                        .when_some(ai_res, |el2, txt| {
+                            let cmd_insert = txt.lines().next().unwrap_or(&txt).to_string();
+                            el2.child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().flex_1().text_xs().font_family("Menlo").child(txt))
+                                    .child(
+                                        Button::new(("term-ai-insert", self.pane.pane_id.as_u128() as u64))
+                                            .compact()
+                                            .secondary()
+                                            .label("Insert into Terminal")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.send_to_targets_or_self(cmd_insert.as_bytes());
+                                                this.focus_handle.focus(window, cx);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                        }),
+                )
+            })
             .when(self.search_open, |el| {
                 let count = self.search_matches.len();
                 let cur = if count == 0 { 0 } else { self.selected_match + 1 };
@@ -439,6 +641,14 @@ impl Render for TerminalView {
                             this.toggle_search(window, cx);
                             return;
                         }
+                        if (m.platform || m.control) && ev.keystroke.key == "i" {
+                            this.toggle_ai_bar(window, cx);
+                            return;
+                        }
+                        if m.alt && ev.keystroke.key == "right" && this.ghost_hint.is_some() {
+                            this.accept_ghost(cx);
+                            return;
+                        }
                         // Ignore standalone shortcut chords for app shell
                         if m.platform && !m.control {
                             return;
@@ -447,6 +657,38 @@ impl Render for TerminalView {
                             ev.keystroke.key.as_str(),
                             ev.keystroke.key_char.as_deref(),
                         ) {
+                            match tkey {
+                                TerminalKey::Enter => {
+                                    let cmd = std::mem::take(&mut this.typed_line);
+                                    this.desktop_state
+                                        .lock()
+                                        .unwrap()
+                                        .record_terminal_command(this.pane.host_id, &cmd);
+                                    this.ghost_hint = None;
+                                }
+                                TerminalKey::Backspace => {
+                                    this.typed_line.pop();
+                                    this.ghost_hint = this
+                                        .desktop_state
+                                        .lock()
+                                        .unwrap()
+                                        .autocomplete_ghost(this.pane.host_id, &this.typed_line);
+                                }
+                                TerminalKey::Char(ch) if !m.control && !m.alt => {
+                                    this.typed_line.push(ch);
+                                    this.ghost_hint = this
+                                        .desktop_state
+                                        .lock()
+                                        .unwrap()
+                                        .autocomplete_ghost(this.pane.host_id, &this.typed_line);
+                                }
+                                _ => {
+                                    if m.control {
+                                        this.typed_line.clear();
+                                        this.ghost_hint = None;
+                                    }
+                                }
+                            }
                             let mods = KeyModifiers {
                                 shift: m.shift,
                                 alt: m.alt,
@@ -684,6 +926,32 @@ impl Render for TerminalView {
                                         ),
                                     };
                                     window.paint_quad(fill(rect, cursor_color.opacity(0.65)));
+
+                                    // 4. Inline offline ghost-text completion after cursor
+                                    if let Some(hint) = ghost_for_canvas.as_deref() {
+                                        let ghost_run = vec![TextRun {
+                                            len: hint.len(),
+                                            font: base_font.clone(),
+                                            color: u32_to_hsla(theme_p.foreground).opacity(0.38),
+                                            background_color: None,
+                                            underline: None,
+                                            strikethrough: None,
+                                        }];
+                                        let shaped_hint = window.text_system().shape_line(
+                                            SharedString::from(hint.to_string()),
+                                            fs,
+                                            &ghost_run,
+                                            None,
+                                        );
+                                        let _ = shaped_hint.paint(
+                                            point(cx_pos + cell_w, cy_pos),
+                                            line_h,
+                                            TextAlign::Left,
+                                            None,
+                                            window,
+                                            cx,
+                                        );
+                                    }
                                 }
                             },
                         )

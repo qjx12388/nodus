@@ -16,6 +16,8 @@ nodus-serial = { workspace = true }
 nodus-terminal = { workspace = true }
 nodus-platform = { workspace = true }
 nodus-sync = { workspace = true }
+nodus-cloud = { workspace = true }
+nodus-ai = { workspace = true }
 
 tokio = { workspace = true }
 serde = { workspace = true }

@@ -1,3 +1,4 @@
+pub mod cloud;
 pub mod hosts;
 pub mod keychain;
 pub mod known_hosts;
@@ -97,6 +98,15 @@ pub struct VaultView {
     pub invite_role: VaultRole,
     pub ai_endpoint_input: Entity<InputState>,
     pub ai_model_input: Entity<InputState>,
+
+    // Cloud inputs
+    pub cloud_aws_name_input: Entity<InputState>,
+    pub cloud_aws_ak_input: Entity<InputState>,
+    pub cloud_aws_sk_input: Entity<InputState>,
+    pub cloud_aws_regions_input: Entity<InputState>,
+    pub cloud_aws_lightsail: bool,
+    pub cloud_do_name_input: Entity<InputState>,
+    pub cloud_do_token_input: Entity<InputState>,
 }
 
 impl VaultView {
@@ -200,6 +210,16 @@ impl VaultView {
             i.set_value(&ai_model, window, cx);
             i
         });
+        let cloud_aws_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Account Name (e.g. AWS Prod)"));
+        let cloud_aws_ak_input = cx.new(|cx| InputState::new(window, cx).placeholder("AWS Access Key ID"));
+        let cloud_aws_sk_input = cx.new(|cx| InputState::new(window, cx).placeholder("AWS Secret Access Key").masked(true));
+        let cloud_aws_regions_input = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("us-east-1,us-west-2");
+            i.set_value("us-east-1", window, cx);
+            i
+        });
+        let cloud_do_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name (e.g. DO Production)"));
+        let cloud_do_token_input = cx.new(|cx| InputState::new(window, cx).placeholder("DigitalOcean Personal Access Token").masked(true));
 
         Self {
             desktop_state,
@@ -262,6 +282,13 @@ impl VaultView {
             invite_role: VaultRole::Operator,
             ai_endpoint_input,
             ai_model_input,
+            cloud_aws_name_input,
+            cloud_aws_ak_input,
+            cloud_aws_sk_input,
+            cloud_aws_regions_input,
+            cloud_aws_lightsail: true,
+            cloud_do_name_input,
+            cloud_do_token_input,
         }
     }
 
@@ -324,11 +351,7 @@ impl Render for VaultView {
             VaultSection::Snippets => snippets::render_snippets_panel(self, window, cx),
             VaultSection::KnownHosts => known_hosts::render_known_hosts_panel(self, window, cx),
             VaultSection::Logs => logs::render_logs_panel(self, window, cx),
-            VaultSection::Cloud => render_phase_placeholder(
-                "Cloud Inventory Sync",
-                "AWS EC2, AWS Lightsail & DigitalOcean Droplet auto-sync UI lands in Phase 5.",
-                cx,
-            ),
+            VaultSection::Cloud => cloud::render_cloud_panel(self, window, cx),
             VaultSection::TeamAudit => team_audit::render_team_audit_panel(self, window, cx),
             VaultSection::Settings => settings::render_settings_panel(self, window, cx),
         };
@@ -408,17 +431,4 @@ impl Render for VaultView {
             // Main Content
             .child(div().flex_1().h_full().p_4().overflow_hidden().child(main_panel))
     }
-}
-
-fn render_phase_placeholder(title: &str, body: &str, cx: &gpui::App) -> gpui::AnyElement {
-    v_flex()
-        .p_6()
-        .gap_3()
-        .rounded_lg()
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().sidebar)
-        .child(div().text_lg().font_bold().child(title.to_string()))
-        .child(div().text_sm().text_color(cx.theme().muted_foreground).child(body.to_string()))
-        .into_any_element()
 }
