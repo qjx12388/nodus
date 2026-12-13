@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Nodus
+GenericName=SSH & Terminal Client
+Comment=Zero-knowledge encrypted SSH, SFTP, Mosh, Telnet, and Serial workspace
+Exec=nodus-desktop %U
+Terminal=false
+Categories=Network;Utility;TerminalEmulator;System;
+StartupWMClass=nodus-desktop
+MimeType=x-scheme-handler/nodus;
