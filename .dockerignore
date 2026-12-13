@@ -1,0 +1,12 @@
+target/
+.git/
+apps/ios/
+apps/android/
+packaging/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+.env
+.env.*
+!.env.example

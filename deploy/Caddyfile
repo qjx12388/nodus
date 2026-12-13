@@ -1,0 +1,4 @@
+{$NODUS_DOMAIN:localhost} {
+    encode gzip zstd
+    reverse_proxy nodusd:8787
+}
