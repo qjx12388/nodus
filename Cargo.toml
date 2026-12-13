@@ -10,7 +10,9 @@ members = [
     "crates/nodus-telnet",
     "crates/nodus-serial",
     "crates/nodus-terminal",
+    "crates/nodus-platform",
     "crates/nodus-cli",
+    "apps/desktop",
 ]
 
 [workspace.package]
@@ -30,6 +32,7 @@ nodus-mosh = { path = "crates/nodus-mosh" }
 nodus-telnet = { path = "crates/nodus-telnet" }
 nodus-serial = { path = "crates/nodus-serial" }
 nodus-terminal = { path = "crates/nodus-terminal" }
+nodus-platform = { path = "crates/nodus-platform" }
 
 # Async & serialization
 tokio = { version = "1.45", features = ["full"] }
@@ -79,10 +82,12 @@ tokio-serial = "5.5.0"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 
-# Desktop UI (pinned to match gpui-component 0.13.0)
-gpui = { package = "gpui-pre", version = "=0.3.16" }
-gpui-component = "0.13.0"
-gpui-kit-assets = "0.13.0"
+# Desktop UI (gpui-fast backend matching gpui-component 0.13.0 on stable rustc)
+gpui = { package = "gpui-fast", version = "=0.1.22" }
+gpui_platform = { package = "gpui-fast-platform", version = "=0.1.22" }
+gpui-component = { version = "0.13.0", default-features = false, features = ["gpui-fast", "syntect"] }
+gpui-kit-assets = { version = "0.13.0", default-features = false, features = ["gpui-fast"] }
+dirs = "6.0"
 
 # Server, CLI & Mobile FFI
 axum = { version = "0.8.9", features = ["ws", "macros"] }
@@ -90,3 +95,7 @@ tower-http = { version = "0.6", features = ["cors", "trace", "limit"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
 uniffi = "0.33.0"
+
+[patch.crates-io]
+gpui-pre-macros = { path = "vendor/gpui-pre-macros" }
+gpui-fast = { path = "vendor/gpui-fast" }

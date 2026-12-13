@@ -1,0 +1,49 @@
+[package]
+name = "nodus-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nodus-core = { workspace = true }
+nodus-crypto = { workspace = true }
+nodus-vault = { workspace = true }
+nodus-ssh = { workspace = true }
+nodus-sftp = { workspace = true }
+nodus-mosh = { workspace = true }
+nodus-telnet = { workspace = true }
+nodus-serial = { workspace = true }
+nodus-terminal = { workspace = true }
+nodus-platform = { workspace = true }
+
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+bytes = { workspace = true }
+async-trait = { workspace = true }
+regex = { workspace = true }
+zeroize = { workspace = true }
+dirs = { workspace = true }
+ssh-key = { workspace = true }
+alacritty_terminal = { workspace = true }
+
+gpui = { workspace = true }
+gpui-component = { workspace = true }
+gpui-kit-assets = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { workspace = true, default-features = false, features = ["font-kit", "runtime_shaders"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { workspace = true, default-features = false, features = ["font-kit", "wayland", "runtime_shaders", "x11"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui_platform = { workspace = true, default-features = false, features = ["font-kit", "runtime_shaders"] }
+
+[dev-dependencies]
+tempfile = "3.20"

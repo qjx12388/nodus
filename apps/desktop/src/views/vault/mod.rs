@@ -1,0 +1,402 @@
+pub mod hosts;
+pub mod keychain;
+pub mod known_hosts;
+pub mod logs;
+pub mod port_forwarding;
+pub mod settings;
+pub mod snippets;
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use gpui::{
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
+};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{InputState, TextareaState};
+use gpui_component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit_assets::IconName;
+use nodus_core::{KeyAlgorithm, PortForwardKind, ProtocolKind};
+use nodus_terminal::{AsciicastRecording, TerminalEngine};
+use uuid::Uuid;
+
+use crate::state::{DesktopState, RefreshCallback, SnippetExecutionOutcome, VaultSection};
+
+pub struct VaultView {
+    pub desktop_state: Arc<Mutex<DesktopState>>,
+    pub on_refresh: RefreshCallback,
+
+    // Hosts & Groups state
+    pub host_search_input: Entity<InputState>,
+    pub selected_group_filter: Option<Uuid>,
+    pub selected_host_id: Option<Uuid>,
+    pub new_host_label: Entity<InputState>,
+    pub new_host_addr: Entity<InputState>,
+    pub new_host_port: Entity<InputState>,
+    pub new_host_user: Entity<InputState>,
+    pub new_host_tags: Entity<InputState>,
+    pub new_host_protocol: ProtocolKind,
+    pub new_group_name: Entity<InputState>,
+    pub new_group_default_port: Entity<InputState>,
+
+    // Keychain state
+    pub new_key_label: Entity<InputState>,
+    pub new_key_alg: KeyAlgorithm,
+    pub ppk_label: Entity<InputState>,
+    pub ppk_content: Entity<TextareaState>,
+    pub ppk_passphrase: Entity<InputState>,
+    pub new_ident_label: Entity<InputState>,
+    pub new_ident_user: Entity<InputState>,
+    pub new_ident_pass: Entity<InputState>,
+    pub deploy_target_host_id: Option<Uuid>,
+    pub revealed_key_public: Option<(String, String)>,
+
+    // Port forwarding state
+    pub new_tunnel_label: Entity<InputState>,
+    pub new_tunnel_kind: PortForwardKind,
+    pub new_tunnel_bind_port: Entity<InputState>,
+    pub new_tunnel_target_host: Entity<InputState>,
+    pub new_tunnel_target_port: Entity<InputState>,
+    pub new_tunnel_host_id: Option<Uuid>,
+
+    // Snippets state
+    pub new_snip_name: Entity<InputState>,
+    pub new_snip_desc: Entity<InputState>,
+    pub new_snip_script: Entity<TextareaState>,
+    pub selected_snippet_id: Option<Uuid>,
+    pub snip_var_inputs: BTreeMap<String, String>,
+    pub snip_var_key: Entity<InputState>,
+    pub snip_var_val: Entity<InputState>,
+    pub snip_target_hosts: HashSet<Uuid>,
+    pub snip_outcomes: Vec<SnippetExecutionOutcome>,
+
+    // Logs & Replay state
+    pub selected_log_path: Option<String>,
+    pub selected_log_text: Option<String>,
+    pub cast_recording: Option<AsciicastRecording>,
+    pub cast_frame_cursor: usize,
+    pub cast_playing: bool,
+    pub cast_speed: f64,
+    pub cast_engine: Arc<Mutex<TerminalEngine>>,
+
+    // Settings inputs
+    pub custom_theme_json: Entity<TextareaState>,
+    pub ssh_config_path_input: Entity<InputState>,
+    pub backup_path_input: Entity<InputState>,
+    pub backup_pass_input: Entity<InputState>,
+    pub ssh_export_preview: Option<String>,
+    pub sync_url_input: Entity<InputState>,
+    pub ai_endpoint_input: Entity<InputState>,
+    pub ai_model_input: Entity<InputState>,
+}
+
+impl VaultView {
+    pub fn new(
+        desktop_state: Arc<Mutex<DesktopState>>,
+        on_refresh: RefreshCallback,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (sync_url, ai_ep, ai_model, backup_default) = {
+            let ds = desktop_state.lock().unwrap();
+            (
+                ds.prefs.sync_server_url.clone(),
+                ds.prefs.ai_endpoint.clone(),
+                ds.prefs.ai_model.clone(),
+                ds.paths
+                    .data_dir
+                    .join("backup.nodusvault")
+                    .to_string_lossy()
+                    .to_string(),
+            )
+        };
+
+        let host_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter hosts or #tags..."));
+        let new_host_label = cx.new(|cx| InputState::new(window, cx).placeholder("Label (e.g. prod-web-01)"));
+        let new_host_addr = cx.new(|cx| InputState::new(window, cx).placeholder("Host / IP (e.g. 10.0.1.24)"));
+        let new_host_port = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("Port");
+            i.set_value("22", window, cx);
+            i
+        });
+        let new_host_user = cx.new(|cx| InputState::new(window, cx).placeholder("Username (optional)"));
+        let new_host_tags = cx.new(|cx| InputState::new(window, cx).placeholder("Tags comma-separated"));
+        let new_group_name = cx.new(|cx| InputState::new(window, cx).placeholder("New Group Name"));
+        let new_group_default_port = cx.new(|cx| InputState::new(window, cx).placeholder("Default SSH Port (optional)"));
+
+        let new_key_label = cx.new(|cx| InputState::new(window, cx).placeholder("Key Label (e.g. prod-ed25519)"));
+        let ppk_label = cx.new(|cx| InputState::new(window, cx).placeholder("Imported PPK Label"));
+        let ppk_content = cx.new(|cx| TextareaState::new(window, cx).placeholder("Paste PuTTY-User-File-3 contents..."));
+        let ppk_passphrase = cx.new(|cx| InputState::new(window, cx).placeholder("PPK Passphrase (optional)").masked(true));
+        let new_ident_label = cx.new(|cx| InputState::new(window, cx).placeholder("Identity Label"));
+        let new_ident_user = cx.new(|cx| InputState::new(window, cx).placeholder("Username (e.g. ubuntu)"));
+        let new_ident_pass = cx.new(|cx| InputState::new(window, cx).placeholder("Password (optional)").masked(true));
+
+        let new_tunnel_label = cx.new(|cx| InputState::new(window, cx).placeholder("Tunnel Label (e.g. Postgres Prod)"));
+        let new_tunnel_bind_port = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("Bind Port");
+            i.set_value("15432", window, cx);
+            i
+        });
+        let new_tunnel_target_host = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("Target Host");
+            i.set_value("127.0.0.1", window, cx);
+            i
+        });
+        let new_tunnel_target_port = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("Target Port");
+            i.set_value("5432", window, cx);
+            i
+        });
+
+        let new_snip_name = cx.new(|cx| InputState::new(window, cx).placeholder("Snippet Name"));
+        let new_snip_desc = cx.new(|cx| InputState::new(window, cx).placeholder("Description"));
+        let new_snip_script = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder("e.g. journalctl -u {{service:nginx}} -n {{lines:50}}")
+        });
+        let snip_var_key = cx.new(|cx| InputState::new(window, cx).placeholder("var name"));
+        let snip_var_val = cx.new(|cx| InputState::new(window, cx).placeholder("value"));
+
+        let custom_theme_json = cx.new(|cx| TextareaState::new(window, cx).placeholder("Paste Nodus JSON theme..."));
+        let ssh_config_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("~/.ssh/config (leave blank for default)"));
+        let backup_path_input = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("Backup path");
+            i.set_value(&backup_default, window, cx);
+            i
+        });
+        let backup_pass_input = cx.new(|cx| InputState::new(window, cx).placeholder("Backup Password").masked(true));
+        let sync_url_input = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("https://nodus.example.com");
+            i.set_value(&sync_url, window, cx);
+            i
+        });
+        let ai_endpoint_input = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("https://api.openai.com/v1 or http://localhost:11434");
+            i.set_value(&ai_ep, window, cx);
+            i
+        });
+        let ai_model_input = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("gpt-4o-mini");
+            i.set_value(&ai_model, window, cx);
+            i
+        });
+
+        Self {
+            desktop_state,
+            on_refresh,
+            host_search_input,
+            selected_group_filter: None,
+            selected_host_id: None,
+            new_host_label,
+            new_host_addr,
+            new_host_port,
+            new_host_user,
+            new_host_tags,
+            new_host_protocol: ProtocolKind::Ssh,
+            new_group_name,
+            new_group_default_port,
+            new_key_label,
+            new_key_alg: KeyAlgorithm::Ed25519,
+            ppk_label,
+            ppk_content,
+            ppk_passphrase,
+            new_ident_label,
+            new_ident_user,
+            new_ident_pass,
+            deploy_target_host_id: None,
+            revealed_key_public: None,
+            new_tunnel_label,
+            new_tunnel_kind: PortForwardKind::Local,
+            new_tunnel_bind_port,
+            new_tunnel_target_host,
+            new_tunnel_target_port,
+            new_tunnel_host_id: None,
+            new_snip_name,
+            new_snip_desc,
+            new_snip_script,
+            selected_snippet_id: None,
+            snip_var_inputs: BTreeMap::new(),
+            snip_var_key,
+            snip_var_val,
+            snip_target_hosts: HashSet::new(),
+            snip_outcomes: Vec::new(),
+            selected_log_path: None,
+            selected_log_text: None,
+            cast_recording: None,
+            cast_frame_cursor: 0,
+            cast_playing: false,
+            cast_speed: 1.0,
+            cast_engine: Arc::new(Mutex::new(TerminalEngine::new(96, 26, 2000))),
+            custom_theme_json,
+            ssh_config_path_input,
+            backup_path_input,
+            backup_pass_input,
+            ssh_export_preview: None,
+            sync_url_input,
+            ai_endpoint_input,
+            ai_model_input,
+        }
+    }
+
+    /// Advance asciicast replay when `cast_playing` is active.
+    pub fn tick_replay(&mut self, theme: &nodus_core::TerminalTheme) {
+        if !self.cast_playing {
+            return;
+        }
+        let Some(rec) = &self.cast_recording else {
+            self.cast_playing = false;
+            return;
+        };
+        let steps = (self.cast_speed.max(1.0) as usize).min(8);
+        let mut eng = self.cast_engine.lock().unwrap();
+        for _ in 0..steps {
+            if let Some(frame) = rec.frames.get(self.cast_frame_cursor) {
+                if frame.event_type == "o" {
+                    let _ = eng.feed_bytes(frame.data.as_bytes());
+                }
+                self.cast_frame_cursor += 1;
+            } else {
+                self.cast_playing = false;
+                break;
+            }
+        }
+        let _ = theme;
+    }
+}
+
+impl Render for VaultView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (section, vaults, active_vid) = {
+            let st = self.desktop_state.lock().unwrap();
+            let vaults = st
+                .store
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|s| s.list_vaults().ok())
+                .unwrap_or_default();
+            (st.vault_section.clone(), vaults, st.active_vault_id)
+        };
+
+        let nav_items = [
+            (VaultSection::Hosts, "Hosts & Groups", IconName::Server),
+            (VaultSection::Keychain, "Keychain", IconName::KeyRound),
+            (VaultSection::PortForwarding, "Port Forwarding", IconName::Network),
+            (VaultSection::Snippets, "Snippets", IconName::Code),
+            (VaultSection::KnownHosts, "Known Hosts", IconName::ShieldCheck),
+            (VaultSection::Logs, "Logs & Replay", IconName::Bookmark),
+            (VaultSection::Cloud, "Cloud Sync", IconName::Cloud),
+            (VaultSection::TeamAudit, "Team & Audit", IconName::Users),
+            (VaultSection::Settings, "Settings", IconName::Settings),
+        ];
+
+        let main_panel = match section {
+            VaultSection::Hosts => hosts::render_hosts_panel(self, window, cx),
+            VaultSection::Keychain => keychain::render_keychain_panel(self, window, cx),
+            VaultSection::PortForwarding => port_forwarding::render_tunnels_panel(self, window, cx),
+            VaultSection::Snippets => snippets::render_snippets_panel(self, window, cx),
+            VaultSection::KnownHosts => known_hosts::render_known_hosts_panel(self, window, cx),
+            VaultSection::Logs => logs::render_logs_panel(self, window, cx),
+            VaultSection::Cloud => render_phase_placeholder(
+                "Cloud Inventory Sync",
+                "AWS EC2, AWS Lightsail & DigitalOcean Droplet auto-sync UI lands in Phase 5.",
+                cx,
+            ),
+            VaultSection::TeamAudit => render_phase_placeholder(
+                "Team Vaults, SSO & Hash-Chained Audit Log",
+                "Zero-knowledge Team RBAC, OIDC/SAML SSO, and tamper-evident Audit Viewer wire in Phase 4.",
+                cx,
+            ),
+            VaultSection::Settings => settings::render_settings_panel(self, window, cx),
+        };
+
+        h_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            // Left Sidebar
+            .child(
+                v_flex()
+                    .w(px(230.))
+                    .h_full()
+                    .p_3()
+                    .gap_3()
+                    .bg(cx.theme().sidebar)
+                    .border_r_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_bold()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("VAULTS"),
+                            )
+                            .children(vaults.into_iter().map(|v| {
+                                let vid = v.id;
+                                let is_cur = active_vid == Some(vid);
+                                h_flex()
+                                    .id(("vault-switch", vid.as_u128() as u64))
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .when(is_cur, |el| el.bg(cx.theme().primary).text_color(cx.theme().primary_foreground))
+                                    .when(!is_cur, |el| el.hover(|s| s.bg(cx.theme().sidebar_accent)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.desktop_state.lock().unwrap().active_vault_id = Some(vid);
+                                        this.selected_host_id = None;
+                                        this.selected_group_filter = None;
+                                        cx.notify();
+                                    }))
+                                    .child(div().text_xs().font_medium().child(v.name))
+                                    .child(div().text_xs().opacity(0.75).child(v.role.as_str()))
+                            })),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_bold()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("NAVIGATION"),
+                            )
+                            .children(nav_items.into_iter().enumerate().map(|(idx, (sec, label, icon))| {
+                                let active = sec == section;
+                                let target_sec = sec.clone();
+                                Button::new(("vault-nav", idx))
+                                    .w_full()
+                                    .justify_start()
+                                    .icon(icon)
+                                    .label(label)
+                                    .when(active, |b| b.secondary())
+                                    .when(!active, |b| b.ghost())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.desktop_state.lock().unwrap().vault_section = target_sec.clone();
+                                        cx.notify();
+                                    }))
+                            })),
+                    ),
+            )
+            // Main Content
+            .child(div().flex_1().h_full().p_4().overflow_hidden().child(main_panel))
+    }
+}
+
+fn render_phase_placeholder(title: &str, body: &str, cx: &gpui::App) -> gpui::AnyElement {
+    v_flex()
+        .p_6()
+        .gap_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().sidebar)
+        .child(div().text_lg().font_bold().child(title.to_string()))
+        .child(div().text_sm().text_color(cx.theme().muted_foreground).child(body.to_string()))
+        .into_any_element()
+}

@@ -1,0 +1,443 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use gpui::{
+    AnyElement, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Styled, Window, div, prelude::FluentBuilder as _, px,
+};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit_assets::IconName;
+use nodus_core::{SplitAxis, SplitNode};
+use uuid::Uuid;
+
+use crate::state::{DesktopState, RefreshCallback, WorkspaceTabState};
+use crate::views::terminal_view::TerminalView;
+
+pub struct WorkspaceView {
+    desktop_state: Arc<Mutex<DesktopState>>,
+    workspace_id: Uuid,
+    on_refresh: RefreshCallback,
+    pane_views: HashMap<Uuid, Entity<TerminalView>>,
+    live_share_popover: bool,
+}
+
+impl WorkspaceView {
+    pub fn new(
+        desktop_state: Arc<Mutex<DesktopState>>,
+        workspace_id: Uuid,
+        on_refresh: RefreshCallback,
+    ) -> Self {
+        Self {
+            desktop_state,
+            workspace_id,
+            on_refresh,
+            pane_views: HashMap::new(),
+            live_share_popover: false,
+        }
+    }
+
+    fn ensure_pane_view(
+        &mut self,
+        pane_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<TerminalView>> {
+        if let Some(v) = self.pane_views.get(&pane_id) {
+            return Some(v.clone());
+        }
+        let pane = self
+            .desktop_state
+            .lock()
+            .unwrap()
+            .panes
+            .get(&pane_id)
+            .cloned()?;
+        let ds = Arc::clone(&self.desktop_state);
+        let ws_id = self.workspace_id;
+        let tv = cx.new(|cx| TerminalView::new(ds, ws_id, pane, window, cx));
+        self.pane_views.insert(pane_id, tv.clone());
+        Some(tv)
+    }
+
+    fn render_node(
+        &mut self,
+        node: &SplitNode,
+        ws: &WorkspaceTabState,
+        can_close: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            SplitNode::Leaf { pane_id, title, .. } => {
+                let pid = *pane_id;
+                let is_focused = pid == ws.focused_pane;
+                let in_multiexec = ws.multiexec_selected.contains(&pid);
+                let tv_opt = self.ensure_pane_view(pid, window, cx);
+                let ws_id = self.workspace_id;
+
+                v_flex()
+                    .id(("ws-pane", pid.as_u128() as u64))
+                    .flex_1()
+                    .size_full()
+                    .min_w(px(120.))
+                    .min_h(px(90.))
+                    .border_1()
+                    .when(is_focused, |el| el.border_color(cx.theme().primary))
+                    .when(!is_focused, |el| el.border_color(cx.theme().border))
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        if let Some(ws) = this.desktop_state.lock().unwrap().workspaces.get_mut(&ws_id) {
+                            ws.focused_pane = pid;
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .py_0p5()
+                            .gap_1()
+                            .justify_between()
+                            .items_center()
+                            .bg(if is_focused {
+                                cx.theme().secondary
+                            } else {
+                                cx.theme().tab_bar
+                            })
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .when(ws.multiexec_enabled, |el| {
+                                        el.child(
+                                            Button::new(("me-chk", pid.as_u128() as u64))
+                                                .compact()
+                                                .ghost()
+                                                .label(if in_multiexec { "[✓]" } else { "[ ]" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(ws) =
+                                                        this.desktop_state.lock().unwrap().workspaces.get_mut(&ws_id)
+                                                    {
+                                                        if ws.multiexec_selected.contains(&pid) {
+                                                            ws.multiexec_selected.remove(&pid);
+                                                        } else {
+                                                            ws.multiexec_selected.insert(pid);
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .child(div().text_xs().font_medium().child(title.clone())),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        Button::new(("pane-splith", pid.as_u128() as u64))
+                                            .ghost()
+                                            .compact()
+                                            .icon(IconName::Columns2)
+                                            .tooltip("Split Right (⌘D)")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let mut st = this.desktop_state.lock().unwrap();
+                                                if let Some(ws) = st.workspaces.get_mut(&ws_id) {
+                                                    ws.focused_pane = pid;
+                                                }
+                                                let host = st.panes.get(&pid).and_then(|p| p.host_id);
+                                                if let Err(e) = st.split_focused_pane(ws_id, SplitAxis::Horizontal, host) {
+                                                    st.last_error = Some(e.to_string());
+                                                }
+                                                drop(st);
+                                                (this.on_refresh)(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("pane-splitv", pid.as_u128() as u64))
+                                            .ghost()
+                                            .compact()
+                                            .label("Split H")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let mut st = this.desktop_state.lock().unwrap();
+                                                if let Some(ws) = st.workspaces.get_mut(&ws_id) {
+                                                    ws.focused_pane = pid;
+                                                }
+                                                let host = st.panes.get(&pid).and_then(|p| p.host_id);
+                                                if let Err(e) = st.split_focused_pane(ws_id, SplitAxis::Vertical, host) {
+                                                    st.last_error = Some(e.to_string());
+                                                }
+                                                drop(st);
+                                                (this.on_refresh)(window, cx);
+                                            })),
+                                    )
+                                    .when(can_close, |el| {
+                                        el.child(
+                                            Button::new(("pane-close", pid.as_u128() as u64))
+                                                .ghost()
+                                                .compact()
+                                                .icon(IconName::X)
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    let _ = this.desktop_state.lock().unwrap().close_workspace_pane(ws_id, pid);
+                                                    this.pane_views.remove(&pid);
+                                                    (this.on_refresh)(window, cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(match tv_opt {
+                        Some(tv) => div().flex_1().size_full().child(tv).into_any_element(),
+                        None => div().flex_1().child("Pane unavailable").into_any_element(),
+                    })
+                    .into_any_element()
+            }
+            SplitNode::Split {
+                axis,
+                first,
+                second,
+                ..
+            } => {
+                let first_el = self.render_node(first, ws, can_close, window, cx);
+                let second_el = self.render_node(second, ws, can_close, window, cx);
+                match axis {
+                    SplitAxis::Horizontal => h_flex()
+                        .flex_1()
+                        .size_full()
+                        .gap_1()
+                        .child(first_el)
+                        .child(second_el)
+                        .into_any_element(),
+                    SplitAxis::Vertical => v_flex()
+                        .flex_1()
+                        .size_full()
+                        .gap_1()
+                        .child(first_el)
+                        .child(second_el)
+                        .into_any_element(),
+                }
+            }
+        }
+    }
+}
+
+impl Render for WorkspaceView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws_opt = self
+            .desktop_state
+            .lock()
+            .unwrap()
+            .workspaces
+            .get(&self.workspace_id)
+            .cloned();
+        let Some(ws) = ws_opt else {
+            return div().size_full().p_4().child("Workspace closed").into_any_element();
+        };
+
+        let pane_count = ws.root.pane_count();
+        let all_leaves = ws.root.leaf_ids();
+        let ws_id = self.workspace_id;
+        let focused_host_id = self
+            .desktop_state
+            .lock()
+            .unwrap()
+            .panes
+            .get(&ws.focused_pane)
+            .and_then(|p| p.host_id);
+
+        let body = if ws.focus_mode && pane_count > 1 {
+            let leaf = SplitNode::Leaf {
+                pane_id: ws.focused_pane,
+                host_id: focused_host_id,
+                title: self
+                    .desktop_state
+                    .lock()
+                    .unwrap()
+                    .panes
+                    .get(&ws.focused_pane)
+                    .map(|p| p.title.clone())
+                    .unwrap_or_else(|| "Focused Pane".into()),
+            };
+            self.render_node(&leaf, &ws, false, window, cx)
+        } else {
+            self.render_node(&ws.root, &ws, pane_count > 1, window, cx)
+        };
+
+        v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_1()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .bg(cx.theme().sidebar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new(("ws-multiexec", ws_id.as_u128() as u64))
+                                    .compact()
+                                    .icon(IconName::Zap)
+                                    .when(ws.multiexec_enabled, |b| b.warning())
+                                    .when(!ws.multiexec_enabled, |b| b.secondary())
+                                    .label(if ws.multiexec_enabled {
+                                        format!("MultiExec ON ({} panes)", ws.multiexec_selected.len())
+                                    } else {
+                                        "MultiExec".into()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(w) = this.desktop_state.lock().unwrap().workspaces.get_mut(&ws_id) {
+                                            w.multiexec_enabled = !w.multiexec_enabled;
+                                            if w.multiexec_enabled && w.multiexec_selected.is_empty() {
+                                                for id in &all_leaves {
+                                                    w.multiexec_selected.insert(*id);
+                                                }
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(pane_count > 1, |el| {
+                                el.child(
+                                    Button::new(("ws-focus-mode", ws_id.as_u128() as u64))
+                                        .compact()
+                                        .icon(IconName::Maximize2)
+                                        .when(ws.focus_mode, |b| b.primary())
+                                        .when(!ws.focus_mode, |b| b.secondary())
+                                        .label(if ws.focus_mode { "Exit Focus" } else { "Focus Mode" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(w) = this.desktop_state.lock().unwrap().workspaces.get_mut(&ws_id) {
+                                                w.focus_mode = !w.focus_mode;
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when_some(focused_host_id, |el, hid| {
+                                el.child(
+                                    Button::new(("ws-open-sftp", ws_id.as_u128() as u64))
+                                        .compact()
+                                        .secondary()
+                                        .icon(IconName::Folder)
+                                        .label("Open SFTP")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let mut st = this.desktop_state.lock().unwrap();
+                                            if let Err(e) = st.open_sftp_for_host(hid) {
+                                                st.last_error = Some(e.to_string());
+                                            }
+                                            drop(st);
+                                            (this.on_refresh)(window, cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{pane_count}/16 panes")))
+                            .child(
+                                Button::new(("ws-live-share", ws_id.as_u128() as u64))
+                                    .compact()
+                                    .secondary()
+                                    .icon(IconName::Share2)
+                                    .label("Live Share")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.live_share_popover = !this.live_share_popover;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .when(ws.multiexec_enabled, |el| {
+                el.child(
+                    h_flex()
+                        .px_3()
+                        .py_1()
+                        .bg(cx.theme().warning.opacity(0.18))
+                        .border_b_1()
+                        .border_color(cx.theme().warning)
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().warning)
+                                .child(format!(
+                                    "MultiExec Active: keystrokes & pastes broadcast simultaneously to {} selected panes",
+                                    ws.multiexec_selected.len()
+                                )),
+                        ),
+                )
+            })
+            .when(self.live_share_popover, |el| {
+                let share_url = ws.live_share_url.clone();
+                let spec_only = ws.live_share_spectators_only;
+                el.child(
+                    h_flex()
+                        .px_3()
+                        .py_2()
+                        .gap_3()
+                        .items_center()
+                        .bg(cx.theme().popover)
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(div().text_xs().font_semibold().child("E2EE Live Session Sharing"))
+                        .child(
+                            Button::new(("ls-mode", ws_id.as_u128() as u64))
+                                .compact()
+                                .ghost()
+                                .label(if spec_only {
+                                    "Role: Spectator (Read-Only)"
+                                } else {
+                                    "Role: Collaborator (Read-Write)"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(w) = this.desktop_state.lock().unwrap().workspaces.get_mut(&ws_id) {
+                                        w.live_share_spectators_only = !w.live_share_spectators_only;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .when_none(&share_url, |el2| {
+                            el2.child(
+                                Button::new(("ls-start", ws_id.as_u128() as u64))
+                                    .compact()
+                                    .primary()
+                                    .label("Generate Share Session Token")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let sid = Uuid::now_v7();
+                                        let url = format!("nodus://share/{sid}");
+                                        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                                        if let Some(w) = this.desktop_state.lock().unwrap().workspaces.get_mut(&ws_id) {
+                                            w.live_share_url = Some(url);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when_some(share_url, |el2, url| {
+                            el2.child(div().text_xs().font_family("Menlo").child(url.clone()))
+                                .child(
+                                    Button::new(("ls-stop", ws_id.as_u128() as u64))
+                                        .compact()
+                                        .danger()
+                                        .label("Stop Share")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(w) = this.desktop_state.lock().unwrap().workspaces.get_mut(&ws_id) {
+                                                w.live_share_url = None;
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                        }),
+                )
+            })
+            .child(div().flex_1().size_full().p_1().child(body))
+            .into_any_element()
+    }
+}

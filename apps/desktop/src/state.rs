@@ -1,0 +1,1576 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow};
+use chrono::Utc;
+use nodus_core::{
+    EffectiveHostConfig, Host, HostGroup, Identity, KeyAlgorithm, KnownHost, LogBookmark,
+    MAX_SPLIT_PANES, PortForwardRule, ProtocolKind, SessionLogMeta, Snippet, SnippetPackage,
+    SplitAxis, SplitNode, SshKeyRecord, TerminalTheme, VaultEntity, builtin_themes, find_theme,
+};
+use nodus_crypto::{KdfParams, MasterKek, RecoveryKey};
+use nodus_mosh::{MoshCmd, MoshSession, bootstrap_mosh};
+use nodus_platform::{
+    AppPaths, BiometricAuth, MemorySecretStore, OsSecretStore, SecretStore, clear_biometric_kek,
+    load_biometric_kek, store_biometric_kek,
+};
+use nodus_serial::{SerialCmd, open_serial};
+use nodus_sftp::{ConflictPolicy, RemoteEntry, SftpClient, TransferQueue};
+use nodus_ssh::{
+    AuthPrompter, HostKeyDecision, HostKeyPrompt, KnownHostVerifier, SshConnection, TunnelManager,
+    deploy_public_key, generate_keypair,
+};
+use nodus_telnet::{TelnetCmd, TelnetSession};
+use nodus_terminal::{
+    LocalPtySession, ProgramStatus, PtyCmd, SessionRecorder, TerminalEngine, TerminalGridSnapshot,
+    TerminalKey,
+};
+use nodus_vault::importers::{
+    putty::import_ppk_key,
+    ssh_config::{export_ssh_config, import_ssh_config_str},
+};
+use nodus_vault::{
+    OpaqueAuthHandle, VaultStore, export_vault_backup, import_vault_backup,
+};
+use std::rc::Rc;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+pub type RefreshCallback = Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>;
+pub type VaultSnapshot = (
+    Uuid,
+    Vec<Host>,
+    Vec<HostGroup>,
+    Vec<SshKeyRecord>,
+    Vec<Identity>,
+    Vec<PortForwardRule>,
+    Vec<Snippet>,
+    Vec<SnippetPackage>,
+    Vec<KnownHost>,
+    Vec<LogBookmark>,
+    Vec<SessionLogMeta>,
+);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultSection {
+    Hosts,
+    Keychain,
+    PortForwarding,
+    Snippets,
+    KnownHosts,
+    Logs,
+    Cloud,
+    TeamAudit,
+    Settings,
+}
+
+#[derive(Debug, Clone)]
+pub enum TabKind {
+    Vaults,
+    Workspace {
+        workspace_id: Uuid,
+    },
+    Sftp {
+        sftp_id: Uuid,
+    },
+    RemoteEditor {
+        editor_id: Uuid,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct DesktopTab {
+    pub id: Uuid,
+    pub title: String,
+    pub pinned: bool,
+    pub group_accent: Option<u32>,
+    pub program_status: ProgramStatus,
+    pub kind: TabKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionStatus {
+    Connecting,
+    Connected,
+    Disconnected(String),
+}
+
+pub enum SessionInputSink {
+    Ssh(mpsc::UnboundedSender<nodus_ssh::ShellCommand>),
+    Mosh(mpsc::UnboundedSender<MoshCmd>),
+    Telnet(mpsc::UnboundedSender<TelnetCmd>),
+    Serial(mpsc::UnboundedSender<SerialCmd>),
+    Local(mpsc::UnboundedSender<PtyCmd>),
+    Disconnected,
+}
+
+impl SessionInputSink {
+    pub fn send_bytes(&self, bytes: Vec<u8>) {
+        match self {
+            SessionInputSink::Ssh(tx) => {
+                let _ = tx.send(nodus_ssh::ShellCommand::Input(bytes));
+            }
+            SessionInputSink::Mosh(tx) => {
+                let _ = tx.send(MoshCmd::Keystroke(bytes));
+            }
+            SessionInputSink::Telnet(tx) => {
+                let _ = tx.send(TelnetCmd::Data(bytes));
+            }
+            SessionInputSink::Serial(tx) => {
+                let _ = tx.send(SerialCmd::Input(bytes));
+            }
+            SessionInputSink::Local(tx) => {
+                let _ = tx.send(PtyCmd::Input(bytes));
+            }
+            SessionInputSink::Disconnected => {}
+        }
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        match self {
+            SessionInputSink::Ssh(tx) => {
+                let _ = tx.send(nodus_ssh::ShellCommand::Resize {
+                    cols: cols as u32,
+                    rows: rows as u32,
+                });
+            }
+            SessionInputSink::Mosh(tx) => {
+                let _ = tx.send(MoshCmd::Resize {
+                    cols: cols as u32,
+                    rows: rows as u32,
+                });
+            }
+            SessionInputSink::Telnet(tx) => {
+                let _ = tx.send(TelnetCmd::Resize { cols, rows });
+            }
+            SessionInputSink::Local(tx) => {
+                let _ = tx.send(PtyCmd::Resize { cols, rows });
+            }
+            SessionInputSink::Serial(_) | SessionInputSink::Disconnected => {}
+        }
+    }
+}
+
+pub struct LiveTerminalPane {
+    pub pane_id: Uuid,
+    pub host_id: Option<Uuid>,
+    pub title: String,
+    pub protocol: ProtocolKind,
+    pub group_accent: Option<u32>,
+    pub theme_override: Option<String>,
+    pub engine: Arc<Mutex<TerminalEngine>>,
+    pub sink: Arc<Mutex<SessionInputSink>>,
+    pub ssh_conn: Arc<Mutex<Option<Arc<SshConnection>>>>,
+    pub sftp_client: Arc<Mutex<Option<Arc<SftpClient>>>>,
+    pub status: Arc<Mutex<ConnectionStatus>>,
+    pub status_badge: Arc<Mutex<ProgramStatus>>,
+    pub cwd: Arc<Mutex<Option<String>>>,
+    pub recorder: Arc<Mutex<Option<SessionRecorder>>>,
+    pub last_dirty_at: Arc<Mutex<Instant>>,
+}
+
+impl LiveTerminalPane {
+    pub fn snapshot(&self, theme: &TerminalTheme) -> TerminalGridSnapshot {
+        self.engine.lock().unwrap().snapshot(theme)
+    }
+
+    pub fn send_input(&self, bytes: Vec<u8>) {
+        if let Ok(mut rec) = self.recorder.lock()
+            && let Some(r) = rec.as_mut()
+        {
+            let _ = r.record_input(&bytes);
+        }
+        self.sink.lock().unwrap().send_bytes(bytes);
+    }
+
+    pub fn resize(&self, cols: usize, rows: usize) {
+        self.engine.lock().unwrap().resize(cols, rows);
+        self.sink
+            .lock()
+            .unwrap()
+            .resize(cols.min(u16::MAX as usize) as u16, rows.min(u16::MAX as usize) as u16);
+    }
+
+    pub fn paste_text(&self, text: &str) {
+        let bytes = self.engine.lock().unwrap().wrap_paste(text);
+        self.send_input(bytes);
+    }
+}
+
+#[derive(Clone)]
+pub struct WorkspaceTabState {
+    pub root: SplitNode,
+    pub focused_pane: Uuid,
+    pub focus_mode: bool,
+    pub multiexec_enabled: bool,
+    pub multiexec_selected: HashSet<Uuid>,
+    pub live_share_url: Option<String>,
+    pub live_share_spectators_only: bool,
+}
+
+#[derive(Clone)]
+pub enum SftpPaneTarget {
+    Local(PathBuf),
+    Remote {
+        host_label: String,
+        path: String,
+        client: Arc<SftpClient>,
+    },
+}
+
+pub struct SftpEntryRow {
+    pub name: String,
+    pub full_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub permissions: u32,
+    pub modified_epoch: Option<u64>,
+}
+
+pub struct SftpTabState {
+    pub title: String,
+    pub left_target: SftpPaneTarget,
+    pub right_target: SftpPaneTarget,
+    pub left_entries: Vec<SftpEntryRow>,
+    pub right_entries: Vec<SftpEntryRow>,
+    pub bookmarks: Vec<String>,
+    pub conflict_policy: ConflictPolicy,
+    pub status_message: Option<String>,
+}
+
+pub struct RemoteEditorTabState {
+    pub title: String,
+    pub remote_path: String,
+    pub language: String,
+    pub sftp: Arc<SftpClient>,
+    pub initial_content: String,
+    pub dirty: bool,
+    pub status_message: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SnippetExecutionOutcome {
+    pub host_label: String,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DesktopPreferences {
+    pub theme_id: String,
+    pub font_family: String,
+    pub font_size: f32,
+    pub auto_lock_secs: u64,
+    pub sync_server_url: String,
+    pub sync_email: String,
+    pub ai_endpoint: String,
+    pub ai_model: String,
+}
+
+impl Default for DesktopPreferences {
+    fn default() -> Self {
+        Self {
+            theme_id: "termius-dark".to_string(),
+            font_family: if cfg!(target_os = "macos") {
+                "Menlo".to_string()
+            } else if cfg!(target_os = "windows") {
+                "Consolas".to_string()
+            } else {
+                "DejaVu Sans Mono".to_string()
+            },
+            font_size: 13.5,
+            auto_lock_secs: 900,
+            sync_server_url: String::new(),
+            sync_email: String::new(),
+            ai_endpoint: String::new(),
+            ai_model: "gpt-4o-mini".to_string(),
+        }
+    }
+}
+
+struct AcceptTofuDesktopVerifier;
+
+#[async_trait::async_trait]
+impl KnownHostVerifier for AcceptTofuDesktopVerifier {
+    async fn on_unknown_host(&self, _prompt: HostKeyPrompt) -> HostKeyDecision {
+        HostKeyDecision::TrustAndRemember
+    }
+}
+
+struct DesktopNoopPrompter;
+
+#[async_trait::async_trait]
+impl AuthPrompter for DesktopNoopPrompter {
+    async fn prompt_password(&self, _user: &str, _host: &str) -> Option<String> {
+        None
+    }
+}
+
+/// Core shared state for `nodus-desktop`.
+pub struct DesktopState {
+    pub runtime: Arc<tokio::runtime::Runtime>,
+    pub paths: AppPaths,
+    pub secret_store: Box<dyn SecretStore>,
+    pub store: Arc<Mutex<Option<VaultStore>>>,
+    pub active_vault_id: Option<Uuid>,
+    pub vault_section: VaultSection,
+    pub tabs: Vec<DesktopTab>,
+    pub active_tab_id: Uuid,
+    pub workspaces: HashMap<Uuid, WorkspaceTabState>,
+    pub panes: HashMap<Uuid, Arc<LiveTerminalPane>>,
+    pub sftp_tabs: HashMap<Uuid, Arc<Mutex<SftpTabState>>>,
+    pub editor_tabs: HashMap<Uuid, Arc<Mutex<RemoteEditorTabState>>>,
+    pub tunnel_manager: Arc<TunnelManager>,
+    pub transfer_queue: Arc<TransferQueue>,
+    pub themes: Vec<TerminalTheme>,
+    pub prefs: DesktopPreferences,
+    pub last_activity: Instant,
+    pub last_error: Option<String>,
+    pub last_notice: Option<String>,
+    pub command_palette_open: bool,
+    pub first_run_recovery_key: Option<String>,
+}
+
+impl DesktopState {
+    pub fn new(paths: AppPaths, use_memory_secrets: bool) -> Result<Self> {
+        paths.ensure_dirs()?;
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(4)
+                .build()?,
+        );
+        let secret_store: Box<dyn SecretStore> = if use_memory_secrets {
+            Box::new(MemorySecretStore::default())
+        } else {
+            Box::new(OsSecretStore::default_store(Some(paths.config_dir.clone())))
+        };
+
+        let store = if VaultStore::is_initialized(&paths.vault_db) {
+            Some(VaultStore::open_locked(&paths.vault_db)?)
+        } else {
+            None
+        };
+
+        let vaults_tab_id = Uuid::now_v7();
+        let prefs = load_preferences(&paths).unwrap_or_default();
+        let mut themes = builtin_themes();
+        load_custom_themes(&paths, &mut themes);
+
+        Ok(Self {
+            runtime,
+            paths,
+            secret_store,
+            store: Arc::new(Mutex::new(store)),
+            active_vault_id: None,
+            vault_section: VaultSection::Hosts,
+            tabs: vec![DesktopTab {
+                id: vaults_tab_id,
+                title: "Vaults".to_string(),
+                pinned: true,
+                group_accent: None,
+                program_status: ProgramStatus::Idle,
+                kind: TabKind::Vaults,
+            }],
+            active_tab_id: vaults_tab_id,
+            workspaces: HashMap::new(),
+            panes: HashMap::new(),
+            sftp_tabs: HashMap::new(),
+            editor_tabs: HashMap::new(),
+            tunnel_manager: Arc::new(TunnelManager::new()),
+            transfer_queue: Arc::new(TransferQueue::new()),
+            themes,
+            prefs,
+            last_activity: Instant::now(),
+            last_error: None,
+            last_notice: None,
+            command_palette_open: false,
+            first_run_recovery_key: None,
+        })
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.store.lock().unwrap().is_some()
+            || VaultStore::is_initialized(&self.paths.vault_db)
+    }
+
+    pub fn is_unlocked(&self) -> bool {
+        self.store
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(VaultStore::is_unlocked)
+    }
+
+    pub fn current_theme(&self) -> TerminalTheme {
+        self.themes
+            .iter()
+            .find(|t| t.id == self.prefs.theme_id)
+            .cloned()
+            .or_else(|| find_theme(&self.prefs.theme_id))
+            .unwrap_or_else(|| builtin_themes().into_iter().next().unwrap())
+    }
+
+    pub fn set_theme(&mut self, theme_id: &str) {
+        self.prefs.theme_id = theme_id.to_string();
+        let _ = save_preferences(&self.paths, &self.prefs);
+    }
+
+    pub fn import_custom_theme_json(&mut self, json: &str) -> Result<TerminalTheme> {
+        let t = TerminalTheme::from_json(json)?;
+        if let Some(existing) = self.themes.iter_mut().find(|x| x.id == t.id) {
+            *existing = t.clone();
+        } else {
+            self.themes.push(t.clone());
+        }
+        let custom_dir = self.paths.config_dir.join("themes");
+        std::fs::create_dir_all(&custom_dir)?;
+        std::fs::write(custom_dir.join(format!("{}.json", t.id)), t.to_json()?)?;
+        self.set_theme(&t.id);
+        Ok(t)
+    }
+
+    pub fn create_vault(&mut self, password: &str, enable_biometric: bool) -> Result<RecoveryKey> {
+        let (mut store, rk) =
+            VaultStore::init_personal(&self.paths.vault_db, password, KdfParams::interactive())?;
+        let vid = store.personal_vault_id()?;
+        if enable_biometric && let Ok(kek) = store.unlock(password) {
+            let _ = store_biometric_kek(self.secret_store.as_ref(), &vid.to_string(), kek.as_bytes());
+        }
+        *self.store.lock().unwrap() = Some(store);
+        self.active_vault_id = Some(vid);
+        self.first_run_recovery_key = Some(rk.to_formatted_string());
+        self.touch_activity();
+        Ok(rk)
+    }
+
+    pub fn unlock_with_password(&mut self, password: &str, enable_biometric: bool) -> Result<()> {
+        let mut guard = self.store.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(VaultStore::open_locked(&self.paths.vault_db)?);
+        }
+        let store = guard.as_mut().unwrap();
+        let kek = store.unlock(password)?;
+        let vid = store.personal_vault_id()?;
+        if enable_biometric {
+            let _ = store_biometric_kek(self.secret_store.as_ref(), &vid.to_string(), kek.as_bytes());
+        }
+        drop(guard);
+        self.active_vault_id = Some(vid);
+        self.touch_activity();
+        self.last_error = None;
+        Ok(())
+    }
+
+    pub fn has_biometric_enrollment(&self) -> bool {
+        if !BiometricAuth::is_available() {
+            return false;
+        }
+        let guard = self.store.lock().unwrap();
+        let Some(store) = guard.as_ref() else {
+            return false;
+        };
+        let Ok(vid) = store.peek_personal_vault_id() else {
+            return false;
+        };
+        load_biometric_kek(self.secret_store.as_ref(), &vid.to_string())
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub fn unlock_with_biometrics(&mut self) -> Result<()> {
+        BiometricAuth::authenticate("Unlock Nodus Encrypted Vault")?;
+        let mut guard = self.store.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(VaultStore::open_locked(&self.paths.vault_db)?);
+        }
+        let store = guard.as_mut().unwrap();
+        let vid = store.peek_personal_vault_id()?;
+        let kek = load_biometric_kek(self.secret_store.as_ref(), &vid.to_string())?
+            .ok_or_else(|| anyhow!("biometric unlock not enrolled yet"))?;
+        store.unlock_with_kek(&MasterKek(*kek))?;
+        drop(guard);
+        self.active_vault_id = Some(vid);
+        self.touch_activity();
+        self.last_error = None;
+        Ok(())
+    }
+
+    pub fn recover_vault(&mut self, recovery_str: &str, new_password: &str) -> Result<()> {
+        let rk = RecoveryKey::from_formatted_string(recovery_str)?;
+        let mut guard = self.store.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(VaultStore::open_locked(&self.paths.vault_db)?);
+        }
+        let store = guard.as_mut().unwrap();
+        store.recover_with_recovery_key(&rk, new_password, KdfParams::interactive())?;
+        let vid = store.personal_vault_id()?;
+        let _ = clear_biometric_kek(self.secret_store.as_ref(), &vid.to_string());
+        drop(guard);
+        self.active_vault_id = Some(vid);
+        self.touch_activity();
+        self.last_error = None;
+        Ok(())
+    }
+
+    pub fn lock(&mut self) {
+        if let Some(store) = self.store.lock().unwrap().as_mut() {
+            store.lock();
+        }
+        self.first_run_recovery_key = None;
+    }
+
+    pub fn touch_activity(&mut self) {
+        self.last_activity = Instant::now();
+    }
+
+    pub fn check_auto_lock(&mut self) -> bool {
+        if self.prefs.auto_lock_secs == 0 || !self.is_unlocked() {
+            return false;
+        }
+        if self.last_activity.elapsed() >= Duration::from_secs(self.prefs.auto_lock_secs) {
+            self.lock();
+            return true;
+        }
+        false
+    }
+
+    pub fn vaults_tab_id(&self) -> Uuid {
+        self.tabs[0].id
+    }
+
+    pub fn select_tab(&mut self, tab_id: Uuid) {
+        if self.tabs.iter().any(|t| t.id == tab_id) {
+            self.active_tab_id = tab_id;
+        }
+    }
+
+    pub fn close_tab(&mut self, tab_id: Uuid) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+            if self.tabs[idx].pinned {
+                return;
+            }
+            let removed = self.tabs.remove(idx);
+            match removed.kind {
+                TabKind::Workspace { workspace_id } => {
+                    if let Some(ws) = self.workspaces.remove(&workspace_id) {
+                        for pid in ws.root.leaf_ids() {
+                            self.panes.remove(&pid);
+                        }
+                    }
+                }
+                TabKind::Sftp { sftp_id } => {
+                    self.sftp_tabs.remove(&sftp_id);
+                }
+                TabKind::RemoteEditor { editor_id } => {
+                    self.editor_tabs.remove(&editor_id);
+                }
+                TabKind::Vaults => {}
+            }
+            if self.active_tab_id == tab_id {
+                let next_idx = idx.saturating_sub(1);
+                self.active_tab_id = self.tabs[next_idx].id;
+            }
+        }
+    }
+
+    /// Open a brand new Workspace tab connected to `host_id` (or Local shell if `None`).
+    pub fn open_workspace_for_host(&mut self, host_id: Option<Uuid>) -> Result<Uuid> {
+        let pane = self.spawn_pane_for_host(host_id)?;
+        let pane_id = pane.pane_id;
+        let title = pane.title.clone();
+        let accent = pane.group_accent;
+        self.panes.insert(pane_id, pane);
+
+        let ws_id = Uuid::now_v7();
+        let ws = WorkspaceTabState {
+            root: SplitNode::Leaf {
+                pane_id,
+                host_id,
+                title: title.clone(),
+            },
+            focused_pane: pane_id,
+            focus_mode: false,
+            multiexec_enabled: false,
+            multiexec_selected: HashSet::from([pane_id]),
+            live_share_url: None,
+            live_share_spectators_only: true,
+        };
+        self.workspaces.insert(ws_id, ws);
+
+        let tab_id = Uuid::now_v7();
+        self.tabs.push(DesktopTab {
+            id: tab_id,
+            title,
+            pinned: false,
+            group_accent: accent,
+            program_status: ProgramStatus::Idle,
+            kind: TabKind::Workspace {
+                workspace_id: ws_id,
+            },
+        });
+        self.active_tab_id = tab_id;
+        self.touch_activity();
+        Ok(tab_id)
+    }
+
+    pub fn split_focused_pane(
+        &mut self,
+        workspace_id: Uuid,
+        axis: SplitAxis,
+        host_id: Option<Uuid>,
+    ) -> Result<Uuid> {
+        let existing_count = self
+            .workspaces
+            .get(&workspace_id)
+            .ok_or_else(|| anyhow!("workspace not found"))?
+            .root
+            .pane_count();
+        if existing_count >= MAX_SPLIT_PANES {
+            return Err(anyhow!("maximum split pane limit ({MAX_SPLIT_PANES}) reached"));
+        }
+
+        let pane = self.spawn_pane_for_host(host_id)?;
+        let new_pane_id = pane.pane_id;
+        let new_title = pane.title.clone();
+        self.panes.insert(new_pane_id, pane);
+
+        let ws = self.workspaces.get_mut(&workspace_id).unwrap();
+        let target = ws.focused_pane;
+        let created_id = ws
+            .root
+            .split_pane(target, axis, host_id, &new_title)?;
+        // Move our `LiveTerminalPane` to match `created_id` so the tree leaf matches map key.
+        if let Some(mut moved) = self.panes.remove(&new_pane_id) {
+            if let Some(inner) = Arc::get_mut(&mut moved) {
+                inner.pane_id = created_id;
+            }
+            self.panes.insert(created_id, moved);
+        }
+        ws.focused_pane = created_id;
+        ws.multiexec_selected.insert(created_id);
+        ws.focus_mode = false;
+        Ok(created_id)
+    }
+
+    pub fn close_workspace_pane(&mut self, workspace_id: Uuid, pane_id: Uuid) -> Result<()> {
+        let ws = self
+            .workspaces
+            .get_mut(&workspace_id)
+            .ok_or_else(|| anyhow!("workspace not found"))?;
+        ws.root.close_pane(pane_id)?;
+        self.panes.remove(&pane_id);
+        ws.multiexec_selected.remove(&pane_id);
+        if ws.focused_pane == pane_id
+            && let Some(first) = ws.root.leaf_ids().first().copied()
+        {
+            ws.focused_pane = first;
+        }
+        Ok(())
+    }
+
+    pub fn open_sftp_for_host(&mut self, host_id: Uuid) -> Result<Uuid> {
+        let vid = self
+            .active_vault_id
+            .ok_or_else(|| anyhow!("no active vault unlocked"))?;
+        let guard = self.store.lock().unwrap();
+        let store = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("vault locked"))?;
+        let host = store.get_host(vid, host_id)?;
+        let chain = resolve_jump_chain(store, vid, host_id)?;
+        let khs = Arc::new(RwLock::new(store.list_known_hosts(vid)?));
+        drop(guard);
+
+        let rt = self.runtime.clone();
+        let sftp_arc = rt.block_on(async move {
+            let conn = SshConnection::connect_chain(
+                &chain,
+                khs,
+                Arc::new(AcceptTofuDesktopVerifier),
+                &DesktopNoopPrompter,
+            )
+            .await?;
+            SftpClient::connect(Arc::new(conn)).await.map_err(anyhow::Error::from)
+        })?;
+        let initial_remote = rt.block_on(sftp_arc.read_dir("."))?;
+
+        let local_root = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        let local_entries = list_local_dir(&local_root).unwrap_or_default();
+        let right_entries = remote_entries_to_rows(&initial_remote, ".");
+
+        let sftp_id = Uuid::now_v7();
+        let state = SftpTabState {
+            title: format!("SFTP · {}", host.label),
+            left_target: SftpPaneTarget::Local(local_root),
+            right_target: SftpPaneTarget::Remote {
+                host_label: host.label.clone(),
+                path: ".".to_string(),
+                client: sftp_arc,
+            },
+            left_entries: local_entries,
+            right_entries,
+            bookmarks: vec![".".into(), "/etc".into(), "/var/log".into(), "/tmp".into()],
+            conflict_policy: ConflictPolicy::Overwrite,
+            status_message: Some("Connected via SFTP".into()),
+        };
+        let state_arc = Arc::new(Mutex::new(state));
+        self.sftp_tabs.insert(sftp_id, state_arc);
+
+        let tab_id = Uuid::now_v7();
+        self.tabs.push(DesktopTab {
+            id: tab_id,
+            title: format!("SFTP · {}", host.label),
+            pinned: false,
+            group_accent: None,
+            program_status: ProgramStatus::Idle,
+            kind: TabKind::Sftp { sftp_id },
+        });
+        self.active_tab_id = tab_id;
+        Ok(tab_id)
+    }
+
+    pub fn open_remote_editor(
+        &mut self,
+        sftp: Arc<SftpClient>,
+        remote_path: &str,
+        host_label: &str,
+    ) -> Result<Uuid> {
+        let text = self
+            .runtime
+            .block_on(sftp.read_file_text(remote_path))
+            .context("reading remote text file")?;
+        let file_name = remote_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(remote_path)
+            .to_string();
+        let language = detect_language_from_path(remote_path);
+
+        let editor_id = Uuid::now_v7();
+        let editor_state = RemoteEditorTabState {
+            title: format!("{file_name} ({host_label})"),
+            remote_path: remote_path.to_string(),
+            language,
+            sftp,
+            initial_content: text,
+            dirty: false,
+            status_message: None,
+        };
+        self.editor_tabs
+            .insert(editor_id, Arc::new(Mutex::new(editor_state)));
+
+        let tab_id = Uuid::now_v7();
+        self.tabs.push(DesktopTab {
+            id: tab_id,
+            title: format!("{file_name} · Edit"),
+            pinned: false,
+            group_accent: None,
+            program_status: ProgramStatus::Idle,
+            kind: TabKind::RemoteEditor { editor_id },
+        });
+        self.active_tab_id = tab_id;
+        Ok(tab_id)
+    }
+
+    fn spawn_pane_for_host(&self, host_id: Option<Uuid>) -> Result<Arc<LiveTerminalPane>> {
+        let pane_id = Uuid::now_v7();
+        let engine = Arc::new(Mutex::new(TerminalEngine::new(100, 32, 10_000)));
+        let sink = Arc::new(Mutex::new(SessionInputSink::Disconnected));
+        let ssh_conn = Arc::new(Mutex::new(None));
+        let sftp_client = Arc::new(Mutex::new(None));
+        let status = Arc::new(Mutex::new(ConnectionStatus::Connecting));
+        let status_badge = Arc::new(Mutex::new(ProgramStatus::Idle));
+        let cwd = Arc::new(Mutex::new(None));
+        let recorder = Arc::new(Mutex::new(None));
+        let last_dirty_at = Arc::new(Mutex::new(Instant::now()));
+
+        if let Some(hid) = host_id {
+            let vid = self
+                .active_vault_id
+                .ok_or_else(|| anyhow!("vault is locked"))?;
+            let guard = self.store.lock().unwrap();
+            let store = guard.as_ref().ok_or_else(|| anyhow!("vault is locked"))?;
+            let host = store.get_host(vid, hid)?;
+            let eff = store.get_effective_host(vid, hid)?;
+            let group_accent = eff
+                .terminal_theme_id
+                .as_deref()
+                .and_then(|id| self.themes.iter().find(|t| t.id == id))
+                .and_then(|t| t.accent_border_color);
+            let theme_override = eff.terminal_theme_id.clone();
+
+            let chain = if matches!(host.protocol, ProtocolKind::Ssh | ProtocolKind::Mosh) {
+                resolve_jump_chain(store, vid, hid)?
+            } else {
+                vec![]
+            };
+            let khs = Arc::new(RwLock::new(store.list_known_hosts(vid)?));
+            let startup_cmd = eff.startup_snippet_id.and_then(|sid| {
+                store
+                    .list_snippets(vid)
+                    .ok()?
+                    .into_iter()
+                    .find(|s| s.id == sid)
+                    .map(|s| s.script)
+            });
+            drop(guard);
+
+            if let Ok(rec) = SessionRecorder::create(&self.paths.logs_dir, Some(host.label.clone()), 100, 32) {
+                *recorder.lock().unwrap() = Some(rec);
+            }
+
+            let pane = Arc::new(LiveTerminalPane {
+                pane_id,
+                host_id: Some(hid),
+                title: host.label.clone(),
+                protocol: host.protocol,
+                group_accent,
+                theme_override,
+                engine: Arc::clone(&engine),
+                sink: Arc::clone(&sink),
+                ssh_conn: Arc::clone(&ssh_conn),
+                sftp_client: Arc::clone(&sftp_client),
+                status: Arc::clone(&status),
+                status_badge: Arc::clone(&status_badge),
+                cwd: Arc::clone(&cwd),
+                recorder: Arc::clone(&recorder),
+                last_dirty_at: Arc::clone(&last_dirty_at),
+            });
+
+            self.spawn_remote_protocol_task(
+                Arc::clone(&pane),
+                host,
+                eff,
+                chain,
+                khs,
+                startup_cmd,
+                Arc::clone(&self.store),
+            );
+            return Ok(pane);
+        }
+
+        // Local PTY session
+        if let Ok(rec) = SessionRecorder::create(&self.paths.logs_dir, Some("Local".into()), 100, 32) {
+            *recorder.lock().unwrap() = Some(rec);
+        }
+        let pty = {
+            let _rt = self.runtime.enter();
+            LocalPtySession::spawn(None, None, 100, 32, &BTreeMap::new())?
+        };
+        *sink.lock().unwrap() = SessionInputSink::Local(pty.cmd_sender());
+        *status.lock().unwrap() = ConnectionStatus::Connected;
+
+        let pane = Arc::new(LiveTerminalPane {
+            pane_id,
+            host_id: None,
+            title: "Local Shell".to_string(),
+            protocol: ProtocolKind::Local,
+            group_accent: None,
+            theme_override: None,
+            engine,
+            sink,
+            ssh_conn,
+            sftp_client,
+            status,
+            status_badge,
+            cwd,
+            recorder,
+            last_dirty_at,
+        });
+
+        let pane_pump = Arc::clone(&pane);
+        let store_ref = Arc::clone(&self.store);
+        let logs_dir = self.paths.logs_dir.clone();
+        self.runtime.spawn(async move {
+            pump_output(pane_pump, pty.rx_output, store_ref, logs_dir).await;
+        });
+        Ok(pane)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_remote_protocol_task(
+        &self,
+        pane: Arc<LiveTerminalPane>,
+        host: Host,
+        eff: EffectiveHostConfig,
+        chain: Vec<OpaqueAuthHandle>,
+        khs: Arc<RwLock<Vec<KnownHost>>>,
+        startup_cmd: Option<String>,
+        store_ref: Arc<Mutex<Option<VaultStore>>>,
+    ) {
+        let logs_dir = self.paths.logs_dir.clone();
+        self.runtime.spawn(async move {
+            match host.protocol {
+                ProtocolKind::Local => {
+                    match LocalPtySession::spawn(None, None, 100, 32, &eff.env) {
+                        Ok(pty) => {
+                            *pane.sink.lock().unwrap() = SessionInputSink::Local(pty.cmd_sender());
+                            *pane.status.lock().unwrap() = ConnectionStatus::Connected;
+                            if let Some(cmd) = startup_cmd {
+                                let _ = pty.cmd_sender().send(PtyCmd::Input(format!("{cmd}\r").into_bytes()));
+                            }
+                            pump_output(pane, pty.rx_output, store_ref, logs_dir).await;
+                        }
+                        Err(e) => {
+                            *pane.status.lock().unwrap() =
+                                ConnectionStatus::Disconnected(e.to_string());
+                        }
+                    }
+                }
+                ProtocolKind::Telnet => {
+                    match TelnetSession::connect(&host.address, &eff.telnet, 100, 32).await {
+                        Ok(sess) => {
+                            *pane.sink.lock().unwrap() = SessionInputSink::Telnet(sess.cmd_sender());
+                            *pane.status.lock().unwrap() = ConnectionStatus::Connected;
+                            pump_output(pane, sess.rx_output, store_ref, logs_dir).await;
+                        }
+                        Err(e) => {
+                            *pane.status.lock().unwrap() =
+                                ConnectionStatus::Disconnected(e.to_string());
+                        }
+                    }
+                }
+                ProtocolKind::Serial => match open_serial(&eff.serial) {
+                    Ok(sess) => {
+                        *pane.sink.lock().unwrap() = SessionInputSink::Serial(sess.cmd_sender());
+                        *pane.status.lock().unwrap() = ConnectionStatus::Connected;
+                        pump_output(pane, sess.rx_output, store_ref, logs_dir).await;
+                    }
+                    Err(e) => {
+                        *pane.status.lock().unwrap() =
+                            ConnectionStatus::Disconnected(e.to_string());
+                    }
+                },
+                ProtocolKind::Mosh => {
+                    match SshConnection::connect_chain(
+                        &chain,
+                        khs,
+                        Arc::new(AcceptTofuDesktopVerifier),
+                        &DesktopNoopPrompter,
+                    )
+                    .await
+                    {
+                        Ok(conn) => {
+                            let conn = Arc::new(conn);
+                            match bootstrap_mosh(&conn, &eff.mosh).await {
+                                Ok(info) => match MoshSession::connect(info, eff.mosh.predict_mode).await {
+                                    Ok(sess) => {
+                                        *pane.sink.lock().unwrap() =
+                                            SessionInputSink::Mosh(sess.cmd_sender());
+                                        *pane.ssh_conn.lock().unwrap() = Some(conn);
+                                        *pane.status.lock().unwrap() = ConnectionStatus::Connected;
+                                        pump_output(pane, sess.rx_output, store_ref, logs_dir).await;
+                                    }
+                                    Err(e) => {
+                                        *pane.status.lock().unwrap() =
+                                            ConnectionStatus::Disconnected(e.to_string());
+                                    }
+                                },
+                                Err(e) => {
+                                    *pane.status.lock().unwrap() =
+                                        ConnectionStatus::Disconnected(e.to_string());
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            *pane.status.lock().unwrap() =
+                                ConnectionStatus::Disconnected(e.to_string());
+                        }
+                    }
+                }
+                ProtocolKind::Ssh => {
+                    match SshConnection::connect_chain(
+                        &chain,
+                        khs,
+                        Arc::new(AcceptTofuDesktopVerifier),
+                        &DesktopNoopPrompter,
+                    )
+                    .await
+                    {
+                        Ok(conn) => {
+                            let conn = Arc::new(conn);
+                            match conn.open_shell("xterm-256color", 100, 32, None).await {
+                                Ok(shell) => {
+                                    let tx = shell.input_sender();
+                                    *pane.sink.lock().unwrap() = SessionInputSink::Ssh(tx.clone());
+                                    *pane.ssh_conn.lock().unwrap() = Some(Arc::clone(&conn));
+                                    *pane.status.lock().unwrap() = ConnectionStatus::Connected;
+                                    if let Some(cmd) = startup_cmd {
+                                        let _ = tx.send(nodus_ssh::ShellCommand::Input(
+                                            format!("{cmd}\r").into_bytes(),
+                                        ));
+                                    }
+                                    if let Ok(sftp) = SftpClient::connect(conn).await {
+                                        *pane.sftp_client.lock().unwrap() = Some(sftp);
+                                    }
+                                    pump_output(pane, shell.rx_output, store_ref, logs_dir).await;
+                                }
+                                Err(e) => {
+                                    *pane.status.lock().unwrap() =
+                                        ConnectionStatus::Disconnected(e.to_string());
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            *pane.status.lock().unwrap() =
+                                ConnectionStatus::Disconnected(e.to_string());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Execute a snippet across one or more hosts concurrently over SSH.
+    pub fn run_snippet_multi_host(
+        &self,
+        vid: Uuid,
+        host_ids: &[Uuid],
+        rendered_script: &str,
+    ) -> Result<Vec<SnippetExecutionOutcome>> {
+        let guard = self.store.lock().unwrap();
+        let store = guard.as_ref().ok_or_else(|| anyhow!("vault is locked"))?;
+        let khs = Arc::new(RwLock::new(store.list_known_hosts(vid)?));
+        let mut jobs = Vec::new();
+        for &hid in host_ids {
+            let host = store.get_host(vid, hid)?;
+            let chain = resolve_jump_chain(store, vid, hid)?;
+            jobs.push((hid, host.label, chain));
+        }
+        drop(guard);
+
+        let script = rendered_script.to_string();
+        let rt = self.runtime.clone();
+        Ok(rt.block_on(async move {
+            let mut handles = Vec::new();
+            for (_hid, label, chain) in jobs {
+                let khs_c = Arc::clone(&khs);
+                let cmd = script.clone();
+                handles.push(tokio::spawn(async move {
+                    match SshConnection::connect_chain(
+                        &chain,
+                        khs_c,
+                        Arc::new(AcceptTofuDesktopVerifier),
+                        &DesktopNoopPrompter,
+                    )
+                    .await
+                    {
+                        Ok(conn) => match conn.exec_command(&cmd, &BTreeMap::new()).await {
+                            Ok(out) => SnippetExecutionOutcome {
+                                host_label: label,
+                                exit_code: out.exit_code.map(|c| c as i32),
+                                stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+                                stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+                                error: None,
+                            },
+                            Err(e) => SnippetExecutionOutcome {
+                                host_label: label,
+                                exit_code: None,
+                                stdout: String::new(),
+                                stderr: String::new(),
+                                error: Some(e.to_string()),
+                            },
+                        },
+                        Err(e) => SnippetExecutionOutcome {
+                            host_label: label,
+                            exit_code: None,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            error: Some(e.to_string()),
+                        },
+                    }
+                }));
+            }
+            let mut results = Vec::new();
+            for h in handles {
+                if let Ok(r) = h.await {
+                    results.push(r);
+                }
+            }
+            results
+        }))
+    }
+
+    pub fn import_ssh_config(&mut self, custom_path: Option<PathBuf>) -> Result<String> {
+        let vid = self
+            .active_vault_id
+            .ok_or_else(|| anyhow!("vault locked"))?;
+        let path = custom_path.unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".ssh/config")
+        });
+        let content = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let mut guard = self.store.lock().unwrap();
+        let store = guard.as_mut().ok_or_else(|| anyhow!("vault locked"))?;
+        let existing_keys = store.list_keys(vid)?;
+        let hlc = store.next_hlc()?;
+        let res = import_ssh_config_str(&content, path.parent(), vid, &existing_keys, hlc)?;
+        let (hc, ic, tc) = (res.hosts.len(), res.identities.len(), res.tunnels.len());
+        for i in res.identities {
+            store.put_entity(VaultEntity::Identity(i))?;
+        }
+        for h in res.hosts {
+            store.put_entity(VaultEntity::Host(h))?;
+        }
+        for t in res.tunnels {
+            store.put_entity(VaultEntity::PortForward(t))?;
+        }
+        Ok(format!(
+            "Imported {hc} hosts, {ic} identities, {tc} tunnels from {}",
+            path.display()
+        ))
+    }
+
+    pub fn export_ssh_config_text(&self) -> Result<String> {
+        let vid = self
+            .active_vault_id
+            .ok_or_else(|| anyhow!("vault locked"))?;
+        let guard = self.store.lock().unwrap();
+        let store = guard.as_ref().ok_or_else(|| anyhow!("vault locked"))?;
+        let groups: HashMap<Uuid, HostGroup> = store
+            .list_groups(vid)?
+            .into_iter()
+            .map(|g| (g.id, g))
+            .collect();
+        let effs: Vec<EffectiveHostConfig> = store
+            .list_hosts(vid)?
+            .iter()
+            .map(|h| EffectiveHostConfig::resolve(h, &groups))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let idents = store.list_identities(vid)?;
+        let tunnels = store.list_tunnels(vid)?;
+        Ok(export_ssh_config(&effs, &idents, &tunnels))
+    }
+
+    pub fn export_backup_to_file(&self, out_path: &PathBuf, backup_password: &str) -> Result<()> {
+        let vid = self
+            .active_vault_id
+            .ok_or_else(|| anyhow!("vault locked"))?;
+        let guard = self.store.lock().unwrap();
+        let store = guard.as_ref().ok_or_else(|| anyhow!("vault locked"))?;
+        let bytes = export_vault_backup(store, vid, backup_password, KdfParams::interactive())?;
+        std::fs::write(out_path, bytes)?;
+        Ok(())
+    }
+
+    pub fn import_backup_from_file(&mut self, in_path: &PathBuf, backup_password: &str) -> Result<usize> {
+        let vid = self
+            .active_vault_id
+            .ok_or_else(|| anyhow!("vault locked"))?;
+        let bytes = std::fs::read(in_path)?;
+        let mut guard = self.store.lock().unwrap();
+        let store = guard.as_mut().ok_or_else(|| anyhow!("vault locked"))?;
+        Ok(import_vault_backup(store, vid, backup_password, &bytes)?)
+    }
+
+    pub fn generate_and_store_key(&mut self, label: &str, alg: KeyAlgorithm) -> Result<SshKeyRecord> {
+        let vid = self
+            .active_vault_id
+            .ok_or_else(|| anyhow!("vault locked"))?;
+        let mut guard = self.store.lock().unwrap();
+        let store = guard.as_mut().ok_or_else(|| anyhow!("vault locked"))?;
+        let hlc = store.next_hlc()?;
+        let rec = generate_keypair(vid, label, alg, None, hlc)?;
+        store.put_entity(VaultEntity::SshKey(rec.clone()))?;
+        Ok(rec)
+    }
+
+    pub fn import_ppk_and_store(
+        &mut self,
+        label: &str,
+        raw_ppk: &str,
+        passphrase: Option<String>,
+    ) -> Result<SshKeyRecord> {
+        let vid = self
+            .active_vault_id
+            .ok_or_else(|| anyhow!("vault locked"))?;
+        let mut guard = self.store.lock().unwrap();
+        let store = guard.as_mut().ok_or_else(|| anyhow!("vault locked"))?;
+        let hlc = store.next_hlc()?;
+        let rec = import_ppk_key(raw_ppk, passphrase, label, vid, hlc)?;
+        store.put_entity(VaultEntity::SshKey(rec.clone()))?;
+        Ok(rec)
+    }
+
+    pub fn deploy_key_to_host(&self, key_id: Uuid, host_id: Uuid) -> Result<()> {
+        let vid = self
+            .active_vault_id
+            .ok_or_else(|| anyhow!("vault locked"))?;
+        let guard = self.store.lock().unwrap();
+        let store = guard.as_ref().ok_or_else(|| anyhow!("vault locked"))?;
+        let key = store
+            .list_keys(vid)?
+            .into_iter()
+            .find(|k| k.id == key_id)
+            .ok_or_else(|| anyhow!("key not found"))?;
+        let chain = resolve_jump_chain(store, vid, host_id)?;
+        let khs = Arc::new(RwLock::new(store.list_known_hosts(vid)?));
+        drop(guard);
+
+        self.runtime.block_on(async move {
+            let conn = SshConnection::connect_chain(
+                &chain,
+                khs,
+                Arc::new(AcceptTofuDesktopVerifier),
+                &DesktopNoopPrompter,
+            )
+            .await?;
+            deploy_public_key(&conn, &key.public_key_openssh)
+                .await
+                .map_err(anyhow::Error::from)
+        })
+    }
+
+    pub fn start_tunnel_rule(&self, rule: PortForwardRule) -> Result<String> {
+        let vid = rule.vault_id;
+        let guard = self.store.lock().unwrap();
+        let store = guard.as_ref().ok_or_else(|| anyhow!("vault locked"))?;
+        let chain = resolve_jump_chain(store, vid, rule.host_id)?;
+        let khs = Arc::new(RwLock::new(store.list_known_hosts(vid)?));
+        drop(guard);
+
+        let tm = Arc::clone(&self.tunnel_manager);
+        let addr = self.runtime.block_on(async move {
+            let conn = SshConnection::connect_chain(
+                &chain,
+                khs,
+                Arc::new(AcceptTofuDesktopVerifier),
+                &DesktopNoopPrompter,
+            )
+            .await?;
+            tm.start_tunnel(rule, Arc::new(conn))
+                .await
+                .map_err(anyhow::Error::from)
+        })?;
+        Ok(addr.to_string())
+    }
+
+    pub fn stop_tunnel_rule(&self, rule_id: Uuid) -> Result<()> {
+        let tm = Arc::clone(&self.tunnel_manager);
+        self.runtime.block_on(async move {
+            tm.stop_tunnel(rule_id).await.map_err(anyhow::Error::from)
+        })
+    }
+
+    /// Upload clipboard image bytes via pane's SFTP channel and paste its remote path into the terminal!
+    pub fn paste_image_to_pane(&self, pane: &Arc<LiveTerminalPane>, bytes: Vec<u8>, ext: &str) -> Result<String> {
+        let sftp_opt = pane.sftp_client.lock().unwrap().clone();
+        let sftp = sftp_opt.ok_or_else(|| anyhow!("no SFTP session attached to this SSH pane"))?;
+        let fname = format!(
+            "/tmp/nodus-paste-{}.{ext}",
+            Utc::now().timestamp_millis()
+        );
+        let path_ret = fname.clone();
+        self.runtime.block_on(async move {
+            sftp.write_file_atomic(&fname, &bytes)
+                .await
+                .map_err(anyhow::Error::from)
+        })?;
+        pane.paste_text(&path_ret);
+        Ok(path_ret)
+    }
+
+    pub fn add_log_bookmark(
+        &self,
+        host_id: Uuid,
+        title: impl Into<String>,
+        excerpt: impl Into<String>,
+        line_offset: u64,
+    ) -> Result<()> {
+        let vid = self
+            .active_vault_id
+            .ok_or_else(|| anyhow!("vault locked"))?;
+        let mut guard = self.store.lock().unwrap();
+        let store = guard.as_mut().ok_or_else(|| anyhow!("vault locked"))?;
+        let hlc = store.next_hlc()?;
+        let bm = LogBookmark {
+            id: Uuid::now_v7(),
+            vault_id: vid,
+            host_id,
+            session_log_id: None,
+            title: title.into(),
+            excerpt: excerpt.into(),
+            line_offset,
+            created_at: Utc::now(),
+            tags: vec![],
+            updated_hlc: hlc,
+            deleted: false,
+        };
+        store.put_entity(VaultEntity::LogBookmark(bm))?;
+        Ok(())
+    }
+
+    pub fn list_vault_snapshot(&self) -> Option<VaultSnapshot> {
+        let vid = self.active_vault_id?;
+        let guard = self.store.lock().unwrap();
+        let store = guard.as_ref()?;
+        if !store.is_unlocked() {
+            return None;
+        }
+        Some((
+            vid,
+            store.list_hosts(vid).unwrap_or_default(),
+            store.list_groups(vid).unwrap_or_default(),
+            store.list_keys(vid).unwrap_or_default(),
+            store.list_identities(vid).unwrap_or_default(),
+            store.list_tunnels(vid).unwrap_or_default(),
+            store.list_snippets(vid).unwrap_or_default(),
+            store.list_snippet_packages(vid).unwrap_or_default(),
+            store.list_known_hosts(vid).unwrap_or_default(),
+            store.list_log_bookmarks(vid).unwrap_or_default(),
+            store.list_session_logs().unwrap_or_default(),
+        ))
+    }
+
+    pub fn tunnel_stats(&self) -> Vec<nodus_ssh::TunnelStatsSnapshot> {
+        let tm = Arc::clone(&self.tunnel_manager);
+        self.runtime.block_on(async move { tm.stats().await })
+    }
+}
+
+async fn pump_output(
+    pane: Arc<LiveTerminalPane>,
+    mut rx_output: mpsc::UnboundedReceiver<Vec<u8>>,
+    store_ref: Arc<Mutex<Option<VaultStore>>>,
+    _logs_dir: PathBuf,
+) {
+    let started_at = Utc::now();
+    while let Some(chunk) = rx_output.recv().await {
+        if let Ok(mut rec) = pane.recorder.lock()
+            && let Some(r) = rec.as_mut()
+        {
+            let _ = r.record_output(&chunk);
+        }
+        let outcome = pane.engine.lock().unwrap().feed_bytes(&chunk);
+        if let Some(cwd) = outcome.cwd {
+            *pane.cwd.lock().unwrap() = Some(cwd);
+        }
+        if let Some(st) = outcome.program_status {
+            *pane.status_badge.lock().unwrap() = st;
+        }
+        for reply in outcome.pty_replies {
+            pane.sink.lock().unwrap().send_bytes(reply);
+        }
+        *pane.last_dirty_at.lock().unwrap() = Instant::now();
+    }
+
+    *pane.status.lock().unwrap() = ConnectionStatus::Disconnected("Session ended".into());
+    if let Ok(mut rec_guard) = pane.recorder.lock()
+        && let Some(mut rec) = rec_guard.take()
+    {
+        let _ = rec.flush();
+        if let Ok(guard) = store_ref.lock()
+            && let Some(store) = guard.as_ref()
+            && store.is_unlocked()
+        {
+            let _ = store.save_session_log_meta(&SessionLogMeta {
+                id: Uuid::now_v7(),
+                host_id: pane.host_id,
+                host_label: pane.title.clone(),
+                started_at,
+                ended_at: Some(Utc::now()),
+                text_log_path: rec.text_path().to_string_lossy().to_string(),
+                cast_log_path: Some(rec.cast_path().to_string_lossy().to_string()),
+                byte_count: rec.bytes_written(),
+            });
+        }
+    }
+}
+
+fn resolve_jump_chain(
+    store: &VaultStore,
+    vid: Uuid,
+    host_id: Uuid,
+) -> Result<Vec<OpaqueAuthHandle>> {
+    let target = store.resolve_auth_handle(vid, host_id)?;
+    let mut chain = Vec::with_capacity(target.host.jump_chain.len() + 1);
+    for hop in &target.host.jump_chain {
+        chain.push(store.resolve_auth_handle(vid, hop.host_id)?);
+    }
+    chain.push(target);
+    Ok(chain)
+}
+
+pub fn list_local_dir(path: &std::path::Path) -> Result<Vec<SftpEntryRow>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        let modified_epoch = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        #[cfg(unix)]
+        let perms = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o777
+        };
+        #[cfg(not(unix))]
+        let perms = if meta.is_dir() { 0o755 } else { 0o644 };
+        out.push(SftpEntryRow {
+            name: entry.file_name().to_string_lossy().to_string(),
+            full_path: entry.path().to_string_lossy().to_string(),
+            is_dir: meta.is_dir(),
+            size: meta.len(),
+            permissions: perms,
+            modified_epoch,
+        });
+    }
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+pub fn remote_entries_to_rows(entries: &[RemoteEntry], base_dir: &str) -> Vec<SftpEntryRow> {
+    let mut rows: Vec<SftpEntryRow> = entries
+        .iter()
+        .filter(|e| e.name != "." && e.name != "..")
+        .map(|e| {
+            let clean_base = base_dir.trim_end_matches('/');
+            let full_path = if clean_base.is_empty() || clean_base == "." {
+                e.name.clone()
+            } else {
+                format!("{clean_base}/{}", e.name)
+            };
+            SftpEntryRow {
+                name: e.name.clone(),
+                full_path,
+                is_dir: matches!(e.kind, nodus_sftp::EntryKind::Directory),
+                size: e.size,
+                permissions: e.permissions & 0o777,
+                modified_epoch: e.mtime.map(|m| m as u64),
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    rows
+}
+
+pub fn detect_language_from_path(path: &str) -> String {
+    let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
+    match ext.as_str() {
+        "rs" => "rust",
+        "py" => "python",
+        "js" => "javascript",
+        "ts" | "tsx" => "typescript",
+        "sh" | "bash" | "zsh" => "bash",
+        "yaml" | "yml" => "yaml",
+        "toml" => "toml",
+        "json" => "json",
+        "conf" | "ini" | "service" => "ini",
+        "md" => "markdown",
+        "sql" => "sql",
+        "go" => "go",
+        _ => "text",
+    }
+    .to_string()
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn load_preferences(paths: &AppPaths) -> Result<DesktopPreferences> {
+    let p = paths.config_dir.join("desktop-prefs.json");
+    let raw = std::fs::read_to_string(p)?;
+    let json: serde_json::Value = serde_json::from_str(&raw)?;
+    Ok(DesktopPreferences {
+        theme_id: json["theme_id"].as_str().unwrap_or("termius-dark").into(),
+        font_family: json["font_family"].as_str().unwrap_or("Menlo").into(),
+        font_size: json["font_size"].as_f64().unwrap_or(13.5) as f32,
+        auto_lock_secs: json["auto_lock_secs"].as_u64().unwrap_or(900),
+        sync_server_url: json["sync_server_url"].as_str().unwrap_or("").into(),
+        sync_email: json["sync_email"].as_str().unwrap_or("").into(),
+        ai_endpoint: json["ai_endpoint"].as_str().unwrap_or("").into(),
+        ai_model: json["ai_model"].as_str().unwrap_or("gpt-4o-mini").into(),
+    })
+}
+
+pub fn save_preferences(paths: &AppPaths, prefs: &DesktopPreferences) -> Result<()> {
+    let p = paths.config_dir.join("desktop-prefs.json");
+    let json = serde_json::json!({
+        "theme_id": prefs.theme_id,
+        "font_family": prefs.font_family,
+        "font_size": prefs.font_size,
+        "auto_lock_secs": prefs.auto_lock_secs,
+        "sync_server_url": prefs.sync_server_url,
+        "sync_email": prefs.sync_email,
+        "ai_endpoint": prefs.ai_endpoint,
+        "ai_model": prefs.ai_model,
+    });
+    std::fs::write(p, serde_json::to_string_pretty(&json)?)?;
+    Ok(())
+}
+
+fn load_custom_themes(paths: &AppPaths, themes: &mut Vec<TerminalTheme>) {
+    let custom_dir = paths.config_dir.join("themes");
+    let Ok(rd) = std::fs::read_dir(custom_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        if entry.path().extension().is_some_and(|e| e == "json")
+            && let Ok(raw) = std::fs::read_to_string(entry.path())
+            && let Ok(t) = TerminalTheme::from_json(&raw)
+        {
+            if let Some(ex) = themes.iter_mut().find(|x| x.id == t.id) {
+                *ex = t;
+            } else {
+                themes.push(t);
+            }
+        }
+    }
+}
+
+/// Convert a GPUI KeyDownEvent to `nodus_terminal::TerminalKey`.
+pub fn gpui_key_to_terminal(key: &str, key_char: Option<&str>) -> Option<TerminalKey> {
+    match key {
+        "enter" | "return" => Some(TerminalKey::Enter),
+        "tab" => Some(TerminalKey::Tab),
+        "backspace" => Some(TerminalKey::Backspace),
+        "escape" => Some(TerminalKey::Escape),
+        "up" => Some(TerminalKey::Up),
+        "down" => Some(TerminalKey::Down),
+        "left" => Some(TerminalKey::Left),
+        "right" => Some(TerminalKey::Right),
+        "home" => Some(TerminalKey::Home),
+        "end" => Some(TerminalKey::End),
+        "insert" => Some(TerminalKey::Insert),
+        "delete" => Some(TerminalKey::Delete),
+        "pageup" => Some(TerminalKey::PageUp),
+        "pagedown" => Some(TerminalKey::PageDown),
+        "space" => Some(TerminalKey::Char(' ')),
+        k if k.starts_with('f') && k.len() <= 3 => k[1..].parse::<u8>().ok().map(TerminalKey::F),
+        _ => {
+            if let Some(kc) = key_char
+                && let Some(ch) = kc.chars().next()
+                && !ch.is_control()
+            {
+                return Some(TerminalKey::Char(ch));
+            }
+            if key.chars().count() == 1 {
+                key.chars().next().map(TerminalKey::Char)
+            } else {
+                None
+            }
+        }
+    }
+}

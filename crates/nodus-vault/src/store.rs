@@ -405,6 +405,11 @@ impl VaultStore {
         Ok(new_kek)
     }
 
+    pub fn peek_personal_vault_id(&self) -> Result<Uuid> {
+        let raw = get_meta(&self.conn, META_PERSONAL_VAULT_ID)?.ok_or(VaultError::NotInitialized)?;
+        Uuid::from_slice(&raw).map_err(|_| VaultError::NotInitialized)
+    }
+
     pub fn personal_vault_id(&self) -> Result<Uuid> {
         Ok(self.state()?.personal_vault_id)
     }
