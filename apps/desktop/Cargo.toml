@@ -15,6 +15,7 @@ nodus-telnet = { workspace = true }
 nodus-serial = { workspace = true }
 nodus-terminal = { workspace = true }
 nodus-platform = { workspace = true }
+nodus-sync = { workspace = true }
 
 tokio = { workspace = true }
 serde = { workspace = true }

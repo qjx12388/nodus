@@ -21,9 +21,11 @@ nodus-mosh = { workspace = true }
 nodus-serial = { workspace = true }
 nodus-sftp = { workspace = true }
 nodus-ssh = { workspace = true }
+nodus-sync = { workspace = true }
 nodus-telnet = { workspace = true }
 nodus-terminal = { workspace = true }
 nodus-vault = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 ssh-key = { workspace = true }
 tokio = { workspace = true }

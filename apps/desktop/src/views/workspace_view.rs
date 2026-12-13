@@ -397,9 +397,13 @@ impl Render for WorkspaceView {
                                     "Role: Collaborator (Read-Write)"
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(w) = this.desktop_state.lock().unwrap().workspaces.get_mut(&ws_id) {
-                                        w.live_share_spectators_only = !w.live_share_spectators_only;
-                                    }
+                                    let mut ds = this.desktop_state.lock().unwrap();
+                                    let next = !ds
+                                        .workspaces
+                                        .get(&ws_id)
+                                        .map(|w| w.live_share_spectators_only)
+                                        .unwrap_or(true);
+                                    ds.set_workspace_live_share_spectators_only(ws_id, next);
                                     cx.notify();
                                 })),
                         )
@@ -408,13 +412,24 @@ impl Render for WorkspaceView {
                                 Button::new(("ls-start", ws_id.as_u128() as u64))
                                     .compact()
                                     .primary()
-                                    .label("Generate Share Session Token")
+                                    .label("Start E2EE Live Share")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let sid = Uuid::now_v7();
-                                        let url = format!("nodus://share/{sid}");
-                                        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-                                        if let Some(w) = this.desktop_state.lock().unwrap().workspaces.get_mut(&ws_id) {
-                                            w.live_share_url = Some(url);
+                                        let res = {
+                                            let mut ds = this.desktop_state.lock().unwrap();
+                                            let spec = ds
+                                                .workspaces
+                                                .get(&ws_id)
+                                                .map(|w| w.live_share_spectators_only)
+                                                .unwrap_or(true);
+                                            ds.start_workspace_live_share(ws_id, spec)
+                                        };
+                                        match res {
+                                            Ok(token) => {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(token));
+                                            }
+                                            Err(e) => {
+                                                this.desktop_state.lock().unwrap().last_error = Some(e.to_string());
+                                            }
                                         }
                                         cx.notify();
                                     })),
@@ -428,9 +443,7 @@ impl Render for WorkspaceView {
                                         .danger()
                                         .label("Stop Share")
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(w) = this.desktop_state.lock().unwrap().workspaces.get_mut(&ws_id) {
-                                                w.live_share_url = None;
-                                            }
+                                            this.desktop_state.lock().unwrap().stop_workspace_live_share(ws_id);
                                             cx.notify();
                                         })),
                                 )

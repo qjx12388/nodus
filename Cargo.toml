@@ -11,6 +11,8 @@ members = [
     "crates/nodus-serial",
     "crates/nodus-terminal",
     "crates/nodus-platform",
+    "crates/nodus-sync",
+    "crates/nodus-server",
     "crates/nodus-cli",
     "apps/desktop",
 ]
@@ -33,6 +35,8 @@ nodus-telnet = { path = "crates/nodus-telnet" }
 nodus-serial = { path = "crates/nodus-serial" }
 nodus-terminal = { path = "crates/nodus-terminal" }
 nodus-platform = { path = "crates/nodus-platform" }
+nodus-sync = { path = "crates/nodus-sync" }
+nodus-server = { path = "crates/nodus-server" }
 
 # Async & serialization
 tokio = { version = "1.45", features = ["full"] }

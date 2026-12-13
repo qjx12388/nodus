@@ -425,6 +425,60 @@ impl VaultStore {
             .ok_or(VaultError::Locked)
     }
 
+    pub fn vault_key(&self, vault_id: Uuid, key_epoch: u32) -> Result<VaultKey> {
+        let st = self.state()?;
+        let role = st
+            .vaults
+            .get(&vault_id)
+            .ok_or(VaultError::VaultNotFound(vault_id))?
+            .role;
+        if !role.has(VaultPermission::MANAGE_MEMBERS) && !role.has(VaultPermission::ROTATE_KEYS) {
+            return Err(CoreError::PermissionDenied {
+                role,
+                required: VaultPermission::ROTATE_KEYS,
+            }
+            .into());
+        }
+        st.vault_keys
+            .get(&(vault_id, key_epoch))
+            .cloned()
+            .ok_or(VaultError::VaultNotFound(vault_id))
+    }
+
+    pub fn open_remote_envelope(&self, env: &EncryptedEnvelope) -> Result<VaultEntity> {
+        let st = self.state()?;
+        let vk = st
+            .vault_keys
+            .get(&(env.vault_id, env.key_epoch))
+            .ok_or(VaultError::VaultNotFound(env.vault_id))?;
+        let pt = open_envelope(vk, env)?;
+        Ok(serde_json::from_slice(&pt)?)
+    }
+
+    pub fn set_user_id(&mut self, new_user_id: Uuid) -> Result<()> {
+        let (kek, id_keys) = {
+            let st = self.state()?;
+            let kek = st.kek.clone().ok_or(VaultError::Locked)?;
+            let id_keys = st.identity_keys.clone().ok_or(VaultError::Locked)?;
+            (kek, id_keys)
+        };
+        let bundle = id_keys.encrypt_bundle(new_user_id, &kek)?;
+        set_meta(&self.conn, META_USER_ID, new_user_id.as_bytes())?;
+        set_meta(&self.conn, META_IDENTITY_BUNDLE, &serde_json::to_vec(&bundle)?)?;
+        if let Some(st) = self.unlocked.as_mut() {
+            st.user_id = new_user_id;
+        }
+        Ok(())
+    }
+
+    pub fn set_device_node_id(&mut self, node_id: String) -> Result<()> {
+        set_meta(&self.conn, META_NODE_ID, node_id.as_bytes())?;
+        let st = self.unlocked.as_mut().ok_or(VaultError::Locked)?;
+        st.node_id = node_id.clone();
+        st.hlc = Some(HlcTimestamp::now(node_id));
+        Ok(())
+    }
+
     pub fn next_hlc(&mut self) -> Result<HlcTimestamp> {
         let st = self.unlocked.as_mut().ok_or(VaultError::Locked)?;
         let hlc = st

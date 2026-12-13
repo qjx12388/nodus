@@ -22,6 +22,12 @@ use nodus_ssh::{
     AuthPrompter, HostKeyDecision, HostKeyPrompt, KnownHostVerifier, SshConnection, TunnelManager,
     deploy_public_key, generate_keypair,
 };
+use nodus_sync::{
+    AuditEventRecord, HostShareEvent, LiveShareHost, LoginPayload, RegisterPayload, SyncClient,
+    SyncEngine, TeamMember, TeamSummary, TotpEnrollInfo,
+};
+use nodus_core::{Vault, VaultKind, VaultRole};
+use nodus_crypto::{create_vault_key_grant, rotate_vault_key, VaultKey, VaultMemberTarget};
 use nodus_telnet::{TelnetCmd, TelnetSession};
 use nodus_terminal::{
     LocalPtySession, ProgramStatus, PtyCmd, SessionRecorder, TerminalEngine, TerminalGridSnapshot,
@@ -168,6 +174,7 @@ pub struct LiveTerminalPane {
     pub status_badge: Arc<Mutex<ProgramStatus>>,
     pub cwd: Arc<Mutex<Option<String>>>,
     pub recorder: Arc<Mutex<Option<SessionRecorder>>>,
+    pub share_mirror_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
     pub last_dirty_at: Arc<Mutex<Instant>>,
 }
 
@@ -207,6 +214,7 @@ pub struct WorkspaceTabState {
     pub multiexec_enabled: bool,
     pub multiexec_selected: HashSet<Uuid>,
     pub live_share_url: Option<String>,
+    pub live_share_session_id: Option<Uuid>,
     pub live_share_spectators_only: bool,
 }
 
@@ -333,6 +341,14 @@ pub struct DesktopState {
     pub last_notice: Option<String>,
     pub command_palette_open: bool,
     pub first_run_recovery_key: Option<String>,
+    pub sync_client: Option<SyncClient>,
+    pub sync_teams: Vec<TeamSummary>,
+    pub selected_team_id: Option<Uuid>,
+    pub sync_members: Vec<TeamMember>,
+    pub sync_audit: Vec<AuditEventRecord>,
+    pub sync_audit_verified: Option<(bool, usize, String)>,
+    pub sync_totp_enroll: Option<TotpEnrollInfo>,
+    pub active_live_shares: HashMap<Uuid, Arc<LiveShareHost>>,
 }
 
 impl DesktopState {
@@ -390,6 +406,14 @@ impl DesktopState {
             last_notice: None,
             command_palette_open: false,
             first_run_recovery_key: None,
+            sync_client: None,
+            sync_teams: Vec::new(),
+            selected_team_id: None,
+            sync_members: Vec::new(),
+            sync_audit: Vec::new(),
+            sync_audit_verified: None,
+            sync_totp_enroll: None,
+            active_live_shares: HashMap::new(),
         })
     }
 
@@ -599,6 +623,7 @@ impl DesktopState {
             multiexec_enabled: false,
             multiexec_selected: HashSet::from([pane_id]),
             live_share_url: None,
+            live_share_session_id: None,
             live_share_spectators_only: true,
         };
         self.workspaces.insert(ws_id, ws);
@@ -840,6 +865,7 @@ impl DesktopState {
                 status_badge: Arc::clone(&status_badge),
                 cwd: Arc::clone(&cwd),
                 recorder: Arc::clone(&recorder),
+                share_mirror_tx: Arc::new(Mutex::new(None)),
                 last_dirty_at: Arc::clone(&last_dirty_at),
             });
 
@@ -881,6 +907,7 @@ impl DesktopState {
             status_badge,
             cwd,
             recorder,
+            share_mirror_tx: Arc::new(Mutex::new(None)),
             last_dirty_at,
         });
 
@@ -1334,6 +1361,414 @@ impl DesktopState {
         let tm = Arc::clone(&self.tunnel_manager);
         self.runtime.block_on(async move { tm.stats().await })
     }
+
+    pub fn sync_auth(&mut self, server_url: &str, email: &str, password: &str, totp_code: Option<String>, register: bool) -> Result<()> {
+        let server_url = server_url.trim().trim_end_matches('/').to_string();
+        if server_url.is_empty() || email.trim().is_empty() || password.is_empty() {
+            return Err(anyhow!("server URL, email, and password are required"));
+        }
+        let client = SyncClient::new(&server_url)?;
+        let (uid, xpub, epub) = {
+            let guard = self.store.lock().unwrap();
+            let st = guard.as_ref().ok_or_else(|| anyhow!("unlock vault first"))?;
+            let keys = st.identity_keys()?;
+            (
+                st.user_id()?,
+                keys.x25519_public.to_bytes(),
+                keys.ed25519_verifying.to_bytes(),
+            )
+        };
+
+        let sess = self.runtime.block_on(async {
+            if register {
+                client
+                    .register(RegisterPayload {
+                        user_id: Some(uid),
+                        email: email.trim().to_string(),
+                        password: password.to_string(),
+                        display_name: None,
+                        x25519_pub: xpub,
+                        ed25519_pub: epub,
+                        encrypted_identity_bundle: None,
+                    })
+                    .await
+            } else {
+                let s = client
+                    .login(LoginPayload {
+                        email: email.trim().to_string(),
+                        password: password.to_string(),
+                        totp_code,
+                    })
+                    .await?;
+                client.update_my_keys(xpub, epub, None).await?;
+                Ok(s)
+            }
+        })?;
+
+        self.prefs.sync_server_url = server_url.clone();
+        self.prefs.sync_email = sess.email.clone();
+        let _ = save_preferences(&self.paths, &self.prefs);
+        if let Some(st) = self.store.lock().unwrap().as_ref() {
+            let _ = st.set_sync_server_url(&server_url);
+        }
+        self.sync_client = Some(client);
+        self.refresh_sync_teams()?;
+        self.last_notice = Some(format!("Signed in as {} ({server_url})", sess.email));
+        Ok(())
+    }
+
+    pub fn sync_now(&mut self) -> Result<String> {
+        let client = self
+            .sync_client
+            .clone()
+            .ok_or_else(|| anyhow!("sign in to a Nodus sync server first"))?;
+        let mut guard = self.store.lock().unwrap();
+        let store = guard.as_mut().ok_or_else(|| anyhow!("unlock vault first"))?;
+        let rep = self
+            .runtime
+            .block_on(async { SyncEngine::sync_now(&client, store).await })?;
+        drop(guard);
+        let _ = self.refresh_sync_teams();
+        let msg = format!(
+            "Synced {} vault(s): pushed {}, pulled {}, conflicts {}",
+            rep.vaults_synced,
+            rep.pushed,
+            rep.pulled,
+            rep.conflicts.len()
+        );
+        self.last_notice = Some(msg.clone());
+        Ok(msg)
+    }
+
+    pub fn sync_enroll_totp(&mut self) -> Result<()> {
+        let client = self
+            .sync_client
+            .clone()
+            .ok_or_else(|| anyhow!("sign in first"))?;
+        let info = self.runtime.block_on(async { client.enroll_totp().await })?;
+        self.sync_totp_enroll = Some(info);
+        self.last_notice = Some("TOTP secret generated; enter a 6-digit code to verify".into());
+        Ok(())
+    }
+
+    pub fn sync_verify_totp(&mut self, code: &str) -> Result<()> {
+        let client = self
+            .sync_client
+            .clone()
+            .ok_or_else(|| anyhow!("sign in first"))?;
+        let enabled = self
+            .runtime
+            .block_on(async { client.verify_totp_enroll(code).await })?;
+        if enabled {
+            self.sync_totp_enroll = None;
+            self.last_notice = Some("2FA TOTP enabled for account".into());
+        }
+        Ok(())
+    }
+
+    pub fn refresh_sync_teams(&mut self) -> Result<()> {
+        let Some(client) = self.sync_client.clone() else {
+            return Ok(());
+        };
+        let teams = self.runtime.block_on(async { client.list_teams().await })?;
+        if self.selected_team_id.is_none() || !teams.iter().any(|t| Some(t.team_id) == self.selected_team_id) {
+            self.selected_team_id = teams.first().map(|t| t.team_id);
+        }
+        self.sync_teams = teams;
+        if let Some(tid) = self.selected_team_id {
+            self.sync_members = self
+                .runtime
+                .block_on(async { client.list_team_members(tid).await })
+                .unwrap_or_default();
+        } else {
+            self.sync_members.clear();
+        }
+        Ok(())
+    }
+
+    pub fn select_sync_team(&mut self, team_id: Uuid) -> Result<()> {
+        self.selected_team_id = Some(team_id);
+        if let Some(client) = self.sync_client.clone() {
+            self.sync_members = self
+                .runtime
+                .block_on(async { client.list_team_members(team_id).await })
+                .unwrap_or_default();
+            self.sync_audit = self
+                .runtime
+                .block_on(async { client.list_audit_events(Some(team_id), Some(100)).await })
+                .unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    pub fn sync_create_team(&mut self, name: &str) -> Result<()> {
+        let client = self
+            .sync_client
+            .clone()
+            .ok_or_else(|| anyhow!("sign in first"))?;
+        let t = self
+            .runtime
+            .block_on(async { client.create_team(name).await })?;
+        self.selected_team_id = Some(t.team_id);
+        self.refresh_sync_teams()?;
+        self.last_notice = Some(format!("Created team '{}'", t.name));
+        Ok(())
+    }
+
+    pub fn sync_create_team_vault(&mut self, team_id: Uuid, name: &str) -> Result<()> {
+        let client = self
+            .sync_client
+            .clone()
+            .ok_or_else(|| anyhow!("sign in first"))?;
+        let sess = client
+            .current_session()
+            .ok_or_else(|| anyhow!("not authenticated"))?;
+        let mut guard = self.store.lock().unwrap();
+        let store = guard.as_mut().ok_or_else(|| anyhow!("unlock vault first"))?;
+        let keys = store.identity_keys()?.clone();
+        let vault_id = Uuid::now_v7();
+        let vk = VaultKey::random()?;
+        let grant = create_vault_key_grant(
+            vault_id,
+            1,
+            &vk,
+            sess.user_id,
+            &keys.x25519_public.to_bytes(),
+            VaultRole::Owner,
+            sess.user_id,
+            &keys,
+        )?;
+        self.runtime
+            .block_on(async { client.create_team_vault(team_id, vault_id, name, &grant).await })?;
+        let now = Utc::now();
+        store.upsert_team_vault_from_grant(
+            Vault {
+                id: vault_id,
+                name: name.to_string(),
+                kind: VaultKind::Team,
+                org_id: Some(team_id),
+                key_epoch: 1,
+                role: VaultRole::Owner,
+                created_at: now,
+                updated_at: now,
+            },
+            &grant,
+            &keys.ed25519_verifying.to_bytes(),
+        )?;
+        drop(guard);
+        self.active_vault_id = Some(vault_id);
+        self.last_notice = Some(format!("Created E2EE team vault '{name}'"));
+        Ok(())
+    }
+
+    pub fn sync_invite_member(&mut self, team_id: Uuid, email: &str, role: VaultRole) -> Result<()> {
+        let client = self
+            .sync_client
+            .clone()
+            .ok_or_else(|| anyhow!("sign in first"))?;
+        let sess = client
+            .current_session()
+            .ok_or_else(|| anyhow!("not authenticated"))?;
+        let member = self
+            .runtime
+            .block_on(async { client.add_team_member(team_id, email, role, vec![]).await })?;
+        let guard = self.store.lock().unwrap();
+        let store = guard.as_ref().ok_or_else(|| anyhow!("unlock vault first"))?;
+        let keys = store.identity_keys()?.clone();
+        let mut grants = Vec::new();
+        for v in store.list_vaults()? {
+            if v.org_id == Some(team_id)
+                && let Ok(vk) = store.vault_key(v.id, v.key_epoch)
+                && let Ok(g) = create_vault_key_grant(
+                    v.id,
+                    v.key_epoch,
+                    &vk,
+                    member.user_id,
+                    &member.x25519_pub,
+                    role,
+                    sess.user_id,
+                    &keys,
+                )
+            {
+                grants.push(g);
+            }
+        }
+        drop(guard);
+        if !grants.is_empty() {
+            self.runtime
+                .block_on(async { client.add_team_member(team_id, email, role, grants).await })?;
+        }
+        self.refresh_sync_teams()?;
+        self.last_notice = Some(format!("Invited {email} as {}", role.as_str()));
+        Ok(())
+    }
+
+    pub fn sync_revoke_member_and_rotate(&mut self, team_id: Uuid, target_user_id: Uuid) -> Result<()> {
+        let client = self
+            .sync_client
+            .clone()
+            .ok_or_else(|| anyhow!("sign in first"))?;
+        let sess = client
+            .current_session()
+            .ok_or_else(|| anyhow!("not authenticated"))?;
+        self.runtime
+            .block_on(async { client.remove_team_member(team_id, target_user_id).await })?;
+        let remaining_members = self
+            .runtime
+            .block_on(async { client.list_team_members(team_id).await })?;
+        let targets: Vec<VaultMemberTarget> = remaining_members
+            .iter()
+            .map(|m| VaultMemberTarget {
+                user_id: m.user_id,
+                x25519_pub: m.x25519_pub,
+                role: m.role,
+            })
+            .collect();
+
+        let mut guard = self.store.lock().unwrap();
+        let store = guard.as_mut().ok_or_else(|| anyhow!("unlock vault first"))?;
+        let keys = store.identity_keys()?.clone();
+        let vaults = store.list_vaults()?;
+        let mut rotated_count = 0usize;
+        for v in vaults {
+            if v.org_id == Some(team_id) && v.role.has(nodus_core::VaultPermission::ROTATE_KEYS) {
+                let (new_epoch, _nk, grants) =
+                    rotate_vault_key(v.id, v.key_epoch, &targets, sess.user_id, &keys)?;
+                self.runtime
+                    .block_on(async { client.rotate_vault_keys(v.id, new_epoch, grants.clone()).await })?;
+                if let Some(my_grant) = grants.into_iter().find(|g| g.recipient_user_id == sess.user_id) {
+                    let mut nv = v.clone();
+                    nv.key_epoch = new_epoch;
+                    nv.updated_at = Utc::now();
+                    store.upsert_team_vault_from_grant(nv, &my_grant, &keys.ed25519_verifying.to_bytes())?;
+                }
+                rotated_count += 1;
+            }
+        }
+        drop(guard);
+        self.refresh_sync_teams()?;
+        self.last_notice = Some(format!("Revoked member and rotated {rotated_count} team vault key(s)"));
+        Ok(())
+    }
+
+    pub fn sync_load_audit(&mut self, team_id: Option<Uuid>) -> Result<()> {
+        let client = self
+            .sync_client
+            .clone()
+            .ok_or_else(|| anyhow!("sign in first"))?;
+        self.sync_audit = self
+            .runtime
+            .block_on(async { client.list_audit_events(team_id, Some(200)).await })?;
+        Ok(())
+    }
+
+    pub fn sync_verify_audit(&mut self, team_id: Option<Uuid>) -> Result<()> {
+        let client = self
+            .sync_client
+            .clone()
+            .ok_or_else(|| anyhow!("sign in first"))?;
+        let res = self
+            .runtime
+            .block_on(async { client.verify_audit(team_id).await })?;
+        self.sync_audit_verified = Some((res.valid, res.count, res.head_hash_hex.clone()));
+        self.last_notice = Some(if res.valid {
+            format!("Audit chain VERIFIED ({} events, head {})", res.count, &res.head_hash_hex[..12.min(res.head_hash_hex.len())])
+        } else {
+            "AUDIT CHAIN TAMPER DETECTED!".into()
+        });
+        Ok(())
+    }
+
+    pub fn sync_export_audit_csv(&self, team_id: Option<Uuid>) -> Result<String> {
+        let client = self
+            .sync_client
+            .clone()
+            .ok_or_else(|| anyhow!("sign in first"))?;
+        Ok(self.runtime.block_on(async { client.export_audit_csv(team_id).await })?)
+    }
+
+    pub fn start_workspace_live_share(&mut self, ws_id: Uuid, spectators_only: bool) -> Result<String> {
+        let client = self
+            .sync_client
+            .clone()
+            .ok_or_else(|| anyhow!("sign in to a Nodus sync server in Team & Audit before starting Live Share"))?;
+        let focused_pane_id = self
+            .workspaces
+            .get(&ws_id)
+            .map(|w| w.focused_pane)
+            .ok_or_else(|| anyhow!("workspace not found"))?;
+        let pane = self
+            .panes
+            .get(&focused_pane_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("pane not found"))?;
+
+        let mode = if spectators_only { "read_only" } else { "read_write" };
+        let label = format!("Live Share: {}", pane.title);
+        let (host, mut ev_rx) = self
+            .runtime
+            .block_on(async { LiveShareHost::start(&client, &label, mode).await })?;
+        let host_arc = Arc::new(host);
+        let share_token = format!(
+            "{} | code={}",
+            host_arc.session.ws_url, host_arc.session.join_code
+        );
+        let sid = host_arc.session.session_id;
+
+        // Wire live terminal output -> encrypted E2EE LiveShareHost stream, and Collaborator input -> pane!
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        *pane.share_mirror_tx.lock().unwrap() = Some(out_tx);
+        let host_out = Arc::clone(&host_arc);
+        self.runtime.spawn(async move {
+            while let Some(chunk) = out_rx.recv().await {
+                let _ = host_out.send_terminal_output(&chunk).await;
+            }
+        });
+        let pane_in = Arc::clone(&pane);
+        self.runtime.spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    HostShareEvent::GuestInput { bytes, .. } => {
+                        pane_in.send_input(bytes);
+                    }
+                    HostShareEvent::Closed => break,
+                    _ => {}
+                }
+            }
+        });
+
+        self.active_live_shares.insert(ws_id, host_arc);
+        if let Some(w) = self.workspaces.get_mut(&ws_id) {
+            w.live_share_url = Some(share_token.clone());
+            w.live_share_session_id = Some(sid);
+            w.live_share_spectators_only = spectators_only;
+        }
+        Ok(share_token)
+    }
+
+    pub fn stop_workspace_live_share(&mut self, ws_id: Uuid) {
+        if let Some(host) = self.active_live_shares.remove(&ws_id)
+            && let Some(client) = self.sync_client.clone()
+        {
+            let _ = self.runtime.block_on(async { host.close(&client).await });
+        }
+        if let Some(w) = self.workspaces.get_mut(&ws_id) {
+            if let Some(p) = self.panes.get(&w.focused_pane) {
+                *p.share_mirror_tx.lock().unwrap() = None;
+            }
+            w.live_share_url = None;
+            w.live_share_session_id = None;
+        }
+    }
+
+    pub fn set_workspace_live_share_spectators_only(&mut self, ws_id: Uuid, spectators_only: bool) {
+        if let Some(host) = self.active_live_shares.get(&ws_id) {
+            host.set_local_allow_input(!spectators_only);
+        }
+        if let Some(w) = self.workspaces.get_mut(&ws_id) {
+            w.live_share_spectators_only = spectators_only;
+        }
+    }
 }
 
 async fn pump_output(
@@ -1348,6 +1783,11 @@ async fn pump_output(
             && let Some(r) = rec.as_mut()
         {
             let _ = r.record_output(&chunk);
+        }
+        if let Ok(mirror) = pane.share_mirror_tx.lock()
+            && let Some(tx) = mirror.as_ref()
+        {
+            let _ = tx.send(chunk.clone());
         }
         let outcome = pane.engine.lock().unwrap().feed_bytes(&chunk);
         if let Some(cwd) = outcome.cwd {

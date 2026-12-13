@@ -5,15 +5,22 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size as term_size};
 use futures::StreamExt;
 use nodus_core::{
     extract_variables, render_snippet, EffectiveHostConfig, Host, HostGroup, KeyAlgorithm,
-    KnownHost, PortForwardKind, PortForwardRule, ProtocolKind, Snippet, VaultEntity,
+    KnownHost, PortForwardKind, PortForwardRule, ProtocolKind, Snippet, Vault, VaultEntity,
+    VaultKind, VaultPermission, VaultRole,
 };
-use nodus_crypto::{KdfParams, RecoveryKey};
+use nodus_crypto::{
+    create_vault_key_grant, rotate_vault_key, KdfParams, RecoveryKey, VaultKey, VaultMemberTarget,
+};
 use nodus_mosh::{bootstrap_mosh, MoshSession};
 use nodus_serial::{list_serial_ports, open_serial};
 use nodus_sftp::{ConflictPolicy, SftpClient, TransferQueue};
 use nodus_ssh::{
     deploy_public_key, generate_keypair, AcceptUnknownOnceVerifier, AuthPrompter, SshConnection,
     TunnelManager,
+};
+use nodus_sync::{
+    AuthSession, GuestShareEvent, HostShareEvent, LiveShareGuest, LiveShareHost, LoginPayload,
+    RegisterPayload, ShareParticipantRole, SyncClient, SyncEngine,
 };
 use nodus_telnet::TelnetSession;
 use nodus_terminal::{LocalPtySession, SessionRecorder};
@@ -83,6 +90,33 @@ enum Commands {
     Serial {
         #[command(subcommand)]
         cmd: SerialCmd,
+    },
+    Login {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        email: String,
+        #[arg(long)]
+        account_password: String,
+        #[arg(long)]
+        totp: Option<String>,
+        #[arg(long)]
+        register: bool,
+    },
+    Sync,
+    Team {
+        #[command(subcommand)]
+        cmd: TeamCmd,
+    },
+    Audit {
+        #[arg(long)]
+        team_id: Option<Uuid>,
+        #[command(subcommand)]
+        cmd: AuditCmd,
+    },
+    Share {
+        #[command(subcommand)]
+        cmd: ShareCmd,
     },
 }
 
@@ -269,6 +303,98 @@ enum TunnelCmd {
 #[derive(Subcommand)]
 enum SerialCmd {
     Ports,
+}
+
+#[derive(Subcommand)]
+enum TeamCmd {
+    Ls,
+    Create {
+        name: String,
+    },
+    CreateVault {
+        team_id: Uuid,
+        name: String,
+    },
+    Members {
+        team_id: Uuid,
+    },
+    Invite {
+        team_id: Uuid,
+        email: String,
+        #[arg(long, default_value = "operator")]
+        role: String,
+    },
+    Revoke {
+        team_id: Uuid,
+        user_id: Uuid,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditCmd {
+    Ls {
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
+    Verify,
+    Csv,
+}
+
+#[derive(Subcommand)]
+enum ShareCmd {
+    Start {
+        label: String,
+        #[arg(long, default_value = "read_only")]
+        mode: String,
+    },
+    Join {
+        ws_url: String,
+        session_id: Uuid,
+        join_code: String,
+        #[arg(long, default_value = "Guest")]
+        name: String,
+    },
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CliSavedSession {
+    server_url: String,
+    session: AuthSession,
+}
+
+fn session_file_path(db_path: &Path) -> PathBuf {
+    db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("sync-session.json")
+}
+
+fn save_cli_session(db_path: &Path, server_url: &str, session: &AuthSession) -> Result<()> {
+    let p = session_file_path(db_path);
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let data = serde_json::to_vec_pretty(&CliSavedSession {
+        server_url: server_url.to_string(),
+        session: session.clone(),
+    })?;
+    std::fs::write(&p, data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn load_cli_client(db_path: &Path) -> Result<SyncClient> {
+    let p = session_file_path(db_path);
+    let raw = std::fs::read(&p)
+        .with_context(|| format!("not logged in (run `nodus login` first; missing {})", p.display()))?;
+    let saved: CliSavedSession = serde_json::from_slice(&raw)?;
+    let client = SyncClient::new(&saved.server_url)?;
+    client.set_session(Some(saved.session));
+    Ok(client)
 }
 
 struct CliPrompter;
@@ -945,6 +1071,264 @@ async fn main() -> Result<()> {
                         "{}\t{}\tVID={:?} PID={:?}",
                         p.port_name, p.description, p.vid, p.pid
                     );
+                }
+            }
+        },
+        Commands::Login {
+            server,
+            email,
+            account_password,
+            totp,
+            register,
+        } => {
+            let store = open_and_unlock(&cli, &db_path)?;
+            let uid = store.user_id()?;
+            let keys = store.identity_keys()?;
+            let client = SyncClient::new(server)?;
+            let sess = if *register {
+                client
+                    .register(RegisterPayload {
+                        user_id: Some(uid),
+                        email: email.clone(),
+                        password: account_password.clone(),
+                        display_name: None,
+                        x25519_pub: keys.x25519_public.to_bytes(),
+                        ed25519_pub: keys.ed25519_verifying.to_bytes(),
+                        encrypted_identity_bundle: None,
+                    })
+                    .await?
+            } else {
+                let s = client
+                    .login(LoginPayload {
+                        email: email.clone(),
+                        password: account_password.clone(),
+                        totp_code: totp.clone(),
+                    })
+                    .await?;
+                client
+                    .update_my_keys(
+                        keys.x25519_public.to_bytes(),
+                        keys.ed25519_verifying.to_bytes(),
+                        None,
+                    )
+                    .await?;
+                s
+            };
+            store.set_sync_server_url(server)?;
+            save_cli_session(&db_path, server, &sess)?;
+            println!("Logged in as {} ({})", sess.email, sess.user_id);
+        }
+        Commands::Sync => {
+            let mut store = open_and_unlock(&cli, &db_path)?;
+            let client = load_cli_client(&db_path)?;
+            let rep = SyncEngine::sync_now(&client, &mut store).await?;
+            println!(
+                "Synced {} vault(s): pushed={} pulled={} conflicts={}",
+                rep.vaults_synced,
+                rep.pushed,
+                rep.pulled,
+                rep.conflicts.len()
+            );
+        }
+        Commands::Team { cmd } => {
+            let client = load_cli_client(&db_path)?;
+            match cmd {
+                TeamCmd::Ls => {
+                    for t in client.list_teams().await? {
+                        println!("{}\t{}\t{:?}", t.team_id, t.name, t.role);
+                    }
+                }
+                TeamCmd::Create { name } => {
+                    let t = client.create_team(name).await?;
+                    println!("Created team '{}' ({})", t.name, t.team_id);
+                }
+                TeamCmd::CreateVault { team_id, name } => {
+                    let mut store = open_and_unlock(&cli, &db_path)?;
+                    let sess = client.current_session().context("not logged in")?;
+                    let keys = store.identity_keys()?.clone();
+                    let vid = Uuid::now_v7();
+                    let vk = VaultKey::random()?;
+                    let grant = create_vault_key_grant(
+                        vid,
+                        1,
+                        &vk,
+                        sess.user_id,
+                        &keys.x25519_public.to_bytes(),
+                        VaultRole::Owner,
+                        sess.user_id,
+                        &keys,
+                    )?;
+                    client.create_team_vault(*team_id, vid, name, &grant).await?;
+                    store.upsert_team_vault_from_grant(
+                        Vault {
+                            id: vid,
+                            name: name.clone(),
+                            kind: VaultKind::Team,
+                            org_id: Some(*team_id),
+                            key_epoch: 1,
+                            role: VaultRole::Owner,
+                            created_at: chrono::Utc::now(),
+                            updated_at: chrono::Utc::now(),
+                        },
+                        &grant,
+                        &keys.ed25519_verifying.to_bytes(),
+                    )?;
+                    println!("Created team vault '{name}' ({vid})");
+                }
+                TeamCmd::Members { team_id } => {
+                    for m in client.list_team_members(*team_id).await? {
+                        println!("{}\t{}\t{}\t{:?}", m.user_id, m.email, m.display_name, m.role);
+                    }
+                }
+                TeamCmd::Invite {
+                    team_id,
+                    email,
+                    role,
+                } => {
+                    let parsed_role =
+                        VaultRole::parse(role).ok_or_else(|| anyhow!("invalid role '{role}'"))?;
+                    let store = open_and_unlock(&cli, &db_path)?;
+                    let sess = client.current_session().context("not logged in")?;
+                    let member = client
+                        .add_team_member(*team_id, email, parsed_role, vec![])
+                        .await?;
+                    let keys = store.identity_keys()?;
+                    let mut grants = Vec::new();
+                    for v in store.list_vaults()? {
+                        if v.org_id == Some(*team_id)
+                            && let Ok(vk) = store.vault_key(v.id, v.key_epoch)
+                            && let Ok(g) = create_vault_key_grant(
+                                v.id,
+                                v.key_epoch,
+                                &vk,
+                                member.user_id,
+                                &member.x25519_pub,
+                                parsed_role,
+                                sess.user_id,
+                                keys,
+                            )
+                        {
+                            grants.push(g);
+                        }
+                    }
+                    if !grants.is_empty() {
+                        client
+                            .add_team_member(*team_id, email, parsed_role, grants)
+                            .await?;
+                    }
+                    println!("Invited {email} as {}", parsed_role.as_str());
+                }
+                TeamCmd::Revoke { team_id, user_id } => {
+                    let mut store = open_and_unlock(&cli, &db_path)?;
+                    let sess = client.current_session().context("not logged in")?;
+                    client.remove_team_member(*team_id, *user_id).await?;
+                    let remaining = client.list_team_members(*team_id).await?;
+                    let targets: Vec<VaultMemberTarget> = remaining
+                        .iter()
+                        .map(|m| VaultMemberTarget {
+                            user_id: m.user_id,
+                            x25519_pub: m.x25519_pub,
+                            role: m.role,
+                        })
+                        .collect();
+                    let keys = store.identity_keys()?.clone();
+                    for v in store.list_vaults()? {
+                        if v.org_id == Some(*team_id) && v.role.has(VaultPermission::ROTATE_KEYS) {
+                            let (ep, _nk, grants) =
+                                rotate_vault_key(v.id, v.key_epoch, &targets, sess.user_id, &keys)?;
+                            client.rotate_vault_keys(v.id, ep, grants.clone()).await?;
+                            if let Some(mg) = grants.into_iter().find(|g| g.recipient_user_id == sess.user_id) {
+                                let mut nv = v.clone();
+                                nv.key_epoch = ep;
+                                store.upsert_team_vault_from_grant(
+                                    nv,
+                                    &mg,
+                                    &keys.ed25519_verifying.to_bytes(),
+                                )?;
+                            }
+                            println!("Rotated vault {} to epoch {ep}", v.id);
+                        }
+                    }
+                    println!("Revoked user {user_id}");
+                }
+            }
+        }
+        Commands::Audit { team_id, cmd } => {
+            let client = load_cli_client(&db_path)?;
+            match cmd {
+                AuditCmd::Ls { limit } => {
+                    for ev in client.list_audit_events(*team_id, Some(*limit)).await? {
+                        println!(
+                            "#{}\t{}\t{}\t{}\t{}",
+                            ev.seq,
+                            ev.action,
+                            ev.actor_email.as_deref().unwrap_or("system"),
+                            ev.target_id,
+                            ev.entry_hash_hex
+                        );
+                    }
+                }
+                AuditCmd::Verify => {
+                    let res = client.verify_audit(*team_id).await?;
+                    println!(
+                        "valid={} count={} head={}",
+                        res.valid, res.count, res.head_hash_hex
+                    );
+                    if !res.valid {
+                        bail!("audit log hash chain verification failed!");
+                    }
+                }
+                AuditCmd::Csv => {
+                    print!("{}", client.export_audit_csv(*team_id).await?);
+                }
+            }
+        }
+        Commands::Share { cmd } => match cmd {
+            ShareCmd::Start { label, mode } => {
+                let client = load_cli_client(&db_path)?;
+                let (host, mut ev_rx) = LiveShareHost::start(&client, label, mode).await?;
+                println!(
+                    "Live Share Ready!\n  session_id={}\n  join_code={}\n  ws_url={}",
+                    host.session.session_id, host.session.join_code, host.session.ws_url
+                );
+                let _ = ShareParticipantRole::Spectator;
+                while let Some(ev) = ev_rx.recv().await {
+                    match ev {
+                        HostShareEvent::GuestJoined {
+                            guest_id,
+                            display_name,
+                            role,
+                        } => eprintln!("Guest joined: {display_name} ({guest_id}, {role:?})"),
+                        HostShareEvent::GuestInput { guest_id, bytes } => {
+                            let _ = std::io::stdout().write_all(&bytes);
+                            let _ = std::io::stdout().flush();
+                            let _ = guest_id;
+                        }
+                        HostShareEvent::Closed => break,
+                        _ => {}
+                    }
+                }
+            }
+            ShareCmd::Join {
+                ws_url,
+                session_id,
+                join_code,
+                name,
+            } => {
+                let (_guest, mut rx) =
+                    LiveShareGuest::connect(ws_url, *session_id, join_code, name).await?;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        GuestShareEvent::Output(bytes) => {
+                            let _ = std::io::stdout().write_all(&bytes);
+                            let _ = std::io::stdout().flush();
+                        }
+                        GuestShareEvent::Rejected { reason } => {
+                            eprintln!("[rejected: {reason}]");
+                        }
+                        GuestShareEvent::Closed => break,
+                        _ => {}
+                    }
                 }
             }
         },

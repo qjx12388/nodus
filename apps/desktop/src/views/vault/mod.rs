@@ -5,6 +5,7 @@ pub mod logs;
 pub mod port_forwarding;
 pub mod settings;
 pub mod snippets;
+pub mod team_audit;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{InputState, TextareaState};
 use gpui_component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
-use nodus_core::{KeyAlgorithm, PortForwardKind, ProtocolKind};
+use nodus_core::{KeyAlgorithm, PortForwardKind, ProtocolKind, VaultRole};
 use nodus_terminal::{AsciicastRecording, TerminalEngine};
 use uuid::Uuid;
 
@@ -87,6 +88,13 @@ pub struct VaultView {
     pub backup_pass_input: Entity<InputState>,
     pub ssh_export_preview: Option<String>,
     pub sync_url_input: Entity<InputState>,
+    pub sync_email_input: Entity<InputState>,
+    pub sync_password_input: Entity<InputState>,
+    pub sync_totp_input: Entity<InputState>,
+    pub new_team_name_input: Entity<InputState>,
+    pub new_team_vault_input: Entity<InputState>,
+    pub invite_email_input: Entity<InputState>,
+    pub invite_role: VaultRole,
     pub ai_endpoint_input: Entity<InputState>,
     pub ai_model_input: Entity<InputState>,
 }
@@ -98,10 +106,11 @@ impl VaultView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (sync_url, ai_ep, ai_model, backup_default) = {
+        let (sync_url, sync_email, ai_ep, ai_model, backup_default) = {
             let ds = desktop_state.lock().unwrap();
             (
                 ds.prefs.sync_server_url.clone(),
+                ds.prefs.sync_email.clone(),
                 ds.prefs.ai_endpoint.clone(),
                 ds.prefs.ai_model.clone(),
                 ds.paths
@@ -167,10 +176,20 @@ impl VaultView {
         });
         let backup_pass_input = cx.new(|cx| InputState::new(window, cx).placeholder("Backup Password").masked(true));
         let sync_url_input = cx.new(|cx| {
-            let mut i = InputState::new(window, cx).placeholder("https://nodus.example.com");
+            let mut i = InputState::new(window, cx).placeholder("http://127.0.0.1:8787");
             i.set_value(&sync_url, window, cx);
             i
         });
+        let sync_email_input = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("Email");
+            i.set_value(&sync_email, window, cx);
+            i
+        });
+        let sync_password_input = cx.new(|cx| InputState::new(window, cx).placeholder("Account Password").masked(true));
+        let sync_totp_input = cx.new(|cx| InputState::new(window, cx).placeholder("2FA code"));
+        let new_team_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("New Team Name (e.g. Platform Ops)"));
+        let new_team_vault_input = cx.new(|cx| InputState::new(window, cx).placeholder("Team Vault Name (e.g. Prod Fleet)"));
+        let invite_email_input = cx.new(|cx| InputState::new(window, cx).placeholder("Member Email"));
         let ai_endpoint_input = cx.new(|cx| {
             let mut i = InputState::new(window, cx).placeholder("https://api.openai.com/v1 or http://localhost:11434");
             i.set_value(&ai_ep, window, cx);
@@ -234,6 +253,13 @@ impl VaultView {
             backup_pass_input,
             ssh_export_preview: None,
             sync_url_input,
+            sync_email_input,
+            sync_password_input,
+            sync_totp_input,
+            new_team_name_input,
+            new_team_vault_input,
+            invite_email_input,
+            invite_role: VaultRole::Operator,
             ai_endpoint_input,
             ai_model_input,
         }
@@ -303,11 +329,7 @@ impl Render for VaultView {
                 "AWS EC2, AWS Lightsail & DigitalOcean Droplet auto-sync UI lands in Phase 5.",
                 cx,
             ),
-            VaultSection::TeamAudit => render_phase_placeholder(
-                "Team Vaults, SSO & Hash-Chained Audit Log",
-                "Zero-knowledge Team RBAC, OIDC/SAML SSO, and tamper-evident Audit Viewer wire in Phase 4.",
-                cx,
-            ),
+            VaultSection::TeamAudit => team_audit::render_team_audit_panel(self, window, cx),
             VaultSection::Settings => settings::render_settings_panel(self, window, cx),
         };
 
