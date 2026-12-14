@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -23,16 +23,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            cmake pkg-config libssl-dev libsqlite3-dev \
+            cmake pkg-config libssl-dev libsqlite3-dev libdbus-1-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libvulkan-dev libasound2-dev libudev-dev libfontconfig1-dev
+            libvulkan-dev libasound2-dev libudev-dev libfontconfig1-dev \
+            desktop-file-utils
       - name: Run workspace tests
         run: cargo test --workspace --locked
       - name: Run workspace clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   ios-simulator:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -51,16 +52,20 @@ jobs:
             CODE_SIGNING_ALLOWED=NO
 
   android-apk:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
       - name: Install Android NDK 27
-        run: sdkmanager "ndk;27.1.12297006" "platforms;android-35" "build-tools;35.0.0"
+        run: |
+          ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "ndk;27.1.12297006" "platforms;android-35" "build-tools;35.0.0"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
@@ -69,17 +74,18 @@ jobs:
         with:
           gradle-version: "8.14.2"
       - name: Build & verify Android debug APK
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.1.12297006
         run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006"
           ./packaging/mobile/build-android.sh
           (cd apps/android && gradle testDebugUnitTest --no-daemon)
 
   docker-server:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Build nodusd container image
         run: docker build -f deploy/Dockerfile -t nodusd:ci .
       - name: Verify nodusd CLI inside container
-        run: docker run --rm nodusd:ci --help
+        run: |
+          docker run --rm nodusd:ci --version
+          docker run --rm nodusd:ci --help

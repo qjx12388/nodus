@@ -4,16 +4,27 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
-cargo build --release -p nodus-desktop -p nodus-cli
+VERSION="${VERSION:-0.0.1}"
+TARGET="${TARGET:-}"
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 
-APP_DIR="$ROOT/target/bundle/Nodus.app"
+BUILD_ARGS=(--release --locked -p nodus-desktop -p nodus-cli)
+BIN_DIR="$ROOT/target/release"
+if [[ -n "$TARGET" ]]; then
+    BUILD_ARGS+=(--target "$TARGET")
+    BIN_DIR="$ROOT/target/$TARGET/release"
+fi
+
+cargo build "${BUILD_ARGS[@]}"
+
+APP_DIR="${APP_DIR:-$ROOT/target/bundle/Nodus.app}"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-cp "$ROOT/target/release/nodus-desktop" "$APP_DIR/Contents/MacOS/nodus-desktop"
-cp "$ROOT/target/release/nodus" "$APP_DIR/Contents/MacOS/nodus"
+cp "$BIN_DIR/nodus-desktop" "$APP_DIR/Contents/MacOS/nodus-desktop"
+cp "$BIN_DIR/nodus" "$APP_DIR/Contents/MacOS/nodus"
 
-cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -33,7 +44,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${VERSION}</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>

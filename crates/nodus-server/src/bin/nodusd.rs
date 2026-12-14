@@ -3,7 +3,7 @@ use nodus_server::build_router;
 use nodus_server::state::{AppState, ServerConfig};
 
 #[derive(Debug, Parser)]
-#[command(name = "nodusd", about = "Nodus self-hosted E2EE sync, RBAC, SSO, audit & live-share server")]
+#[command(name = "nodusd", version, about = "Nodus self-hosted E2EE sync, RBAC, SSO, audit & live-share server")]
 struct Cli {
     #[arg(long, env = "NODUS_BIND", default_value = "0.0.0.0:8787")]
     bind: String,

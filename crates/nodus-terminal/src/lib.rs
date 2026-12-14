@@ -101,21 +101,24 @@ mod tests {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[tokio::test]
     async fn local_pty_spawns_and_outputs() {
-        let mut pty = LocalPtySession::spawn(
-            Some(("/bin/sh", &["-c", "echo NODUS_PTY_OK"])),
-            None,
-            80,
-            24,
-            &Default::default(),
-        )
-        .unwrap();
+        #[cfg(windows)]
+        let cmd: (&str, &[&str]) = ("cmd.exe", &["/C", "echo NODUS_PTY_OK"]);
+        #[cfg(not(windows))]
+        let cmd: (&str, &[&str]) = ("/bin/sh", &["-c", "echo NODUS_PTY_OK"]);
+
+        let mut pty =
+            LocalPtySession::spawn(Some(cmd), None, 80, 24, &Default::default()).unwrap();
         let mut collected = Vec::new();
-        while let Some(chunk) = pty.rx_output.recv().await {
-            collected.extend_from_slice(&chunk);
-            if String::from_utf8_lossy(&collected).contains("NODUS_PTY_OK") {
-                break;
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while let Some(chunk) = pty.rx_output.recv().await {
+                collected.extend_from_slice(&chunk);
+                if String::from_utf8_lossy(&collected).contains("NODUS_PTY_OK") {
+                    break;
+                }
             }
-        }
+        })
+        .await
+        .expect("timed out waiting for PTY output");
         assert!(String::from_utf8_lossy(&collected).contains("NODUS_PTY_OK"));
     }
 }

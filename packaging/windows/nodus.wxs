@@ -1,9 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <?ifndef ProductVersion?>
+    <?define ProductVersion = "0.0.1"?>
+  <?endif?>
   <Package
       Name="Nodus"
       Manufacturer="Nodus Contributors"
-      Version="0.1.0"
+      Version="$(var.ProductVersion)"
       UpgradeCode="9E3563F6-1B65-4F92-8D97-3B4AC9E4B010"
       Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of Nodus is already installed." />

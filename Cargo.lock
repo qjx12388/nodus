@@ -5209,7 +5209,7 @@ dependencies = [
 
 [[package]]
 name = "nodus-ai"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "axum",
  "futures",
@@ -5227,7 +5227,7 @@ dependencies = [
 
 [[package]]
 name = "nodus-cli"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5258,7 +5258,7 @@ dependencies = [
 
 [[package]]
 name = "nodus-cloud"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "axum",
  "chrono",
@@ -5281,7 +5281,7 @@ dependencies = [
 
 [[package]]
 name = "nodus-core"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -5296,7 +5296,7 @@ dependencies = [
 
 [[package]]
 name = "nodus-crypto"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -5318,7 +5318,7 @@ dependencies = [
 
 [[package]]
 name = "nodus-desktop"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -5357,7 +5357,7 @@ dependencies = [
 
 [[package]]
 name = "nodus-mobile-ffi"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5384,7 +5384,7 @@ dependencies = [
 
 [[package]]
 name = "nodus-mosh"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "aes 0.9.4",
  "base64 0.22.1",
@@ -5402,7 +5402,7 @@ dependencies = [
 
 [[package]]
 name = "nodus-platform"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
  "block2 0.6.2",
@@ -5423,7 +5423,7 @@ dependencies = [
 
 [[package]]
 name = "nodus-serial"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "nodus-core",
  "serde",
@@ -5435,7 +5435,7 @@ dependencies = [
 
 [[package]]
 name = "nodus-server"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5472,7 +5472,7 @@ dependencies = [
 
 [[package]]
 name = "nodus-sftp"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5496,7 +5496,7 @@ dependencies = [
 
 [[package]]
 name = "nodus-ssh"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5520,7 +5520,7 @@ dependencies = [
 
 [[package]]
 name = "nodus-sync"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -5543,7 +5543,7 @@ dependencies = [
 
 [[package]]
 name = "nodus-telnet"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "nodus-core",
  "thiserror 2.0.21",
@@ -5553,7 +5553,7 @@ dependencies = [
 
 [[package]]
 name = "nodus-terminal"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
@@ -5572,7 +5572,7 @@ dependencies = [
 
 [[package]]
 name = "nodus-vault"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",

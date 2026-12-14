@@ -7,4 +7,5 @@ Exec=nodus-desktop %U
 Terminal=false
 Categories=Network;Utility;TerminalEmulator;System;
 StartupWMClass=nodus-desktop
+Icon=nodus
 MimeType=x-scheme-handler/nodus;

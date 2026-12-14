@@ -1,0 +1,443 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - '[0-9]*.*.*'
+      - 'v[0-9]*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Git tag to build and publish (e.g. 0.0.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-apple:
+    runs-on: macos-15
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build and package macOS arm64 & x86_64
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          mkdir -p dist
+          for pair in "aarch64-apple-darwin:arm64" "x86_64-apple-darwin:x86_64"; do
+            RUST_TARGET="${pair%%:*}"
+            ARCH_LABEL="${pair##*:}"
+
+            cargo build --release --locked --target "$RUST_TARGET" -p nodus-desktop -p nodus-cli -p nodus-server
+
+            APP_DIR="$PWD/target/bundle-${ARCH_LABEL}/Nodus.app"
+            VERSION="$VERSION" TARGET="$RUST_TARGET" APP_DIR="$APP_DIR" ./packaging/macos/bundle.sh
+
+            STAGE="target/dmg-${ARCH_LABEL}"
+            rm -rf "$STAGE"
+            mkdir -p "$STAGE"
+            cp -R "$APP_DIR" "$STAGE/"
+            ln -s /Applications "$STAGE/Applications"
+            hdiutil create -volname "Nodus ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "dist/Nodus-${VERSION}-macos-${ARCH_LABEL}.dmg"
+
+            COPYFILE_DISABLE=1 tar -czf "dist/nodus-${VERSION}-macos-${ARCH_LABEL}.tar.gz" -C "target/${RUST_TARGET}/release" nodus nodusd
+          done
+
+      - name: Smoke-test native macOS binaries
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          ./target/aarch64-apple-darwin/release/nodus --version | grep -F "$VERSION"
+          ./target/aarch64-apple-darwin/release/nodusd --version | grep -F "$VERSION"
+
+      - name: Build iOS XCFramework and unsigned IPA
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          ./packaging/mobile/build-ios.sh
+
+          mkdir -p target/ios-xcfw
+          cp -R apps/ios/Frameworks/NodusCore.xcframework target/ios-xcfw/
+          cp apps/ios/Generated/nodus_mobile_ffi.swift target/ios-xcfw/
+          (cd target/ios-xcfw && zip -r -y "$GITHUB_WORKSPACE/dist/NodusCore-${VERSION}-ios-xcframework.zip" NodusCore.xcframework nodus_mobile_ffi.swift)
+
+          xcodebuild -project apps/ios/Nodus.xcodeproj -scheme NodusApp -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath target/ios-derived \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+
+          mkdir -p target/ios-ipa/Payload
+          cp -R target/ios-derived/Build/Products/Release-iphoneos/NodusApp.app target/ios-ipa/Payload/
+          (cd target/ios-ipa && zip -r -y "$GITHUB_WORKSPACE/dist/Nodus-${VERSION}-ios-unsigned.ipa" Payload)
+          unzip -l "dist/Nodus-${VERSION}-ios-unsigned.ipa" | grep "Payload/NodusApp.app/NodusApp"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apple-artifacts
+          path: dist/*
+          if-no-files-found: error
+
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch_label: x86_64
+            appimage_arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch_label: arm64
+            appimage_arch: aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Install Linux desktop & crypto system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake pkg-config libssl-dev libsqlite3-dev libdbus-1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev libasound2-dev libudev-dev libfontconfig1-dev \
+            desktop-file-utils file
+
+      - name: Validate desktop entry
+        run: desktop-file-validate packaging/linux/nodus.desktop
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Linux release binaries
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          cargo build --release --locked -p nodus-desktop -p nodus-cli -p nodus-server
+          ./target/release/nodus --version | grep -F "$VERSION"
+          ./target/release/nodusd --version | grep -F "$VERSION"
+
+      - name: Install appimagetool and package AppImage & tarball
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          ARCH_LABEL: ${{ matrix.arch_label }}
+          APPIMAGE_ARCH: ${{ matrix.appimage_arch }}
+        run: |
+          curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${APPIMAGE_ARCH}.AppImage" -o /tmp/appimagetool
+          chmod +x /tmp/appimagetool
+          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
+
+          mkdir -p dist
+          APPIMAGE_PATH="$PWD/dist/Nodus-${VERSION}-linux-${ARCH_LABEL}.AppImage"
+          ARCH="$APPIMAGE_ARCH" APPIMAGE_EXTRACT_AND_RUN=1 APPIMAGE_OUT="$APPIMAGE_PATH" ./packaging/linux/build-appimage.sh
+          test -s "$APPIMAGE_PATH"
+          chmod +x "$APPIMAGE_PATH"
+
+          tar -czf "dist/nodus-${VERSION}-linux-${ARCH_LABEL}.tar.gz" -C target/release nodus-desktop nodus nodusd
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch_label }}-artifacts
+          path: dist/*
+          if-no-files-found: error
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $version = $tag -replace '^v', ''
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build and smoke-test Windows release binaries
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          cargo build --release --locked -p nodus-desktop -p nodus-cli -p nodus-server
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $nodusVer = & .\target\release\nodus.exe --version
+          if ($LASTEXITCODE -ne 0 -or ($nodusVer -notmatch [regex]::Escape($env:VERSION))) {
+            Write-Error "Unexpected nodus --version output: $nodusVer"
+          }
+          $nodusdVer = & .\target\release\nodusd.exe --version
+          if ($LASTEXITCODE -ne 0 -or ($nodusdVer -notmatch [regex]::Escape($env:VERSION))) {
+            Write-Error "Unexpected nodusd --version output: $nodusdVer"
+          }
+
+      - name: Package Windows MSI and portable ZIP
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          dotnet tool install --global wix --version 4.*
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Push-Location packaging/windows
+          wix build nodus.wxs -arch x64 -d "ProductVersion=$env:VERSION" -o "..\..\dist\Nodus-$env:VERSION-windows-x86_64.msi"
+          $wixCode = $LASTEXITCODE
+          Pop-Location
+          if ($wixCode -ne 0) { exit $wixCode }
+
+          Compress-Archive -Path target/release/nodus-desktop.exe,target/release/nodus.exe,target/release/nodusd.exe -DestinationPath "dist/nodus-$env:VERSION-windows-x86_64.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: dist/*
+          if-no-files-found: error
+
+  build-android:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android NDK 27
+        run: |
+          ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "ndk;27.1.12297006" "platforms;android-35" "build-tools;35.0.0"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.2"
+
+      - name: Build & verify Android release APK
+        env:
+          NODUS_VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_TYPE: release
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006"
+          ./packaging/mobile/build-android.sh
+          (cd apps/android && gradle testDebugUnitTest --no-daemon)
+
+          mkdir -p dist
+          APK_OUT="dist/Nodus-${NODUS_VERSION}-android-universal.apk"
+          cp apps/android/app/build/outputs/apk/release/app-release.apk "$APK_OUT"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$APK_OUT"
+          unzip -l "$APK_OUT" | grep "lib/arm64-v8a/libnodus_mobile_ffi.so"
+          unzip -l "$APK_OUT" | grep "lib/x86_64/libnodus_mobile_ffi.so"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-artifacts
+          path: dist/*
+          if-no-files-found: error
+
+  publish-docker:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build, smoke-test, and push nodusd container image
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          OWNER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE="ghcr.io/${OWNER}/nodusd"
+          docker build -f deploy/Dockerfile \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            -t "${IMAGE}:${VERSION}" \
+            -t "${IMAGE}:latest" \
+            .
+          docker run --rm "${IMAGE}:${VERSION}" --version | grep -F "${VERSION}"
+          docker run --rm "${IMAGE}:${VERSION}" --help >/dev/null
+          docker push "${IMAGE}:${VERSION}"
+          docker push "${IMAGE}:latest"
+
+  publish-release:
+    needs: [build-apple, build-linux, build-windows, build-android, publish-docker]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify artifacts, generate SHA256SUMS, and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          OWNER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          expected=(
+            "Nodus-${VERSION}-macos-arm64.dmg"
+            "nodus-${VERSION}-macos-arm64.tar.gz"
+            "Nodus-${VERSION}-macos-x86_64.dmg"
+            "nodus-${VERSION}-macos-x86_64.tar.gz"
+            "Nodus-${VERSION}-linux-x86_64.AppImage"
+            "nodus-${VERSION}-linux-x86_64.tar.gz"
+            "Nodus-${VERSION}-linux-arm64.AppImage"
+            "nodus-${VERSION}-linux-arm64.tar.gz"
+            "Nodus-${VERSION}-windows-x86_64.msi"
+            "nodus-${VERSION}-windows-x86_64.zip"
+            "Nodus-${VERSION}-android-universal.apk"
+            "Nodus-${VERSION}-ios-unsigned.ipa"
+            "NodusCore-${VERSION}-ios-xcframework.zip"
+          )
+
+          for file in "${expected[@]}"; do
+            test -s "release-assets/${file}" || { echo "Missing or empty asset: ${file}"; exit 1; }
+          done
+
+          (cd release-assets && LC_ALL=C sha256sum * > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+          cat > release-notes.md <<NOTES
+          ## Nodus ${VERSION}
+
+          Zero-knowledge encrypted SSH, SFTP, Mosh, Telnet, and Serial workspace across macOS, Linux, Windows, iOS/iPadOS, and Android, paired with the \`nodus\` CLI and self-hosted \`nodusd\` team sync server.
+
+          ### Downloads
+
+          | Platform | Package | Architecture |
+          | :--- | :--- | :--- |
+          | **macOS Desktop** | \`Nodus-${VERSION}-macos-arm64.dmg\` | Apple Silicon (\`arm64\`) |
+          | **macOS Desktop** | \`Nodus-${VERSION}-macos-x86_64.dmg\` | Intel (\`x86_64\`) |
+          | **macOS CLI & Server** | \`nodus-${VERSION}-macos-arm64.tar.gz\` / \`nodus-${VERSION}-macos-x86_64.tar.gz\` | \`arm64\` / \`x86_64\` |
+          | **Linux Desktop (AppImage)** | \`Nodus-${VERSION}-linux-x86_64.AppImage\` / \`Nodus-${VERSION}-linux-arm64.AppImage\` | \`x86_64\` / \`arm64\` |
+          | **Linux Desktop, CLI & Server** | \`nodus-${VERSION}-linux-x86_64.tar.gz\` / \`nodus-${VERSION}-linux-arm64.tar.gz\` | \`x86_64\` / \`arm64\` |
+          | **Windows Installer** | \`Nodus-${VERSION}-windows-x86_64.msi\` | \`x86_64\` |
+          | **Windows Portable** | \`nodus-${VERSION}-windows-x86_64.zip\` | \`x86_64\` |
+          | **Android** | \`Nodus-${VERSION}-android-universal.apk\` | Universal (\`arm64-v8a\` + \`x86_64\`) |
+          | **iOS / iPadOS** | \`Nodus-${VERSION}-ios-unsigned.ipa\` | \`arm64\` (unsigned) |
+          | **iOS Core XCFramework** | \`NodusCore-${VERSION}-ios-xcframework.zip\` | \`iphoneos\` + \`iphonesimulator\` |
+          | **Docker Server (\`nodusd\`)** | \`ghcr.io/${OWNER}/nodusd:${VERSION}\` | \`linux/amd64\` |
+
+          ### Platform Notes
+
+          - **macOS**: Ad-hoc signed. If Gatekeeper blocks first launch, run \`xattr -dr com.apple.quarantine /Applications/Nodus.app\`.
+          - **Linux AppImage**: Make executable before launching: \`chmod +x Nodus-${VERSION}-linux-*.AppImage\`.
+          - **Android**: Signed with the standard Android debug certificate so it can be installed directly for evaluation (re-sign with your release keystore for store distribution).
+          - **iOS**: \`Nodus-${VERSION}-ios-unsigned.ipa\` is unsigned and requires signing with an Apple Developer certificate/sideloading tool (e.g., AltStore, Sideloadly, or Xcode).
+          - **Docker (\`nodusd\`)**: \`docker pull ghcr.io/${OWNER}/nodusd:${VERSION}\`
+          - **Checksums**: Verify downloaded archives against \`SHA256SUMS.txt\`: \`sha256sum -c SHA256SUMS.txt\`.
+          NOTES
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --title "Nodus ${VERSION}" --notes-file release-notes.md --draft=false --latest
+          else
+            gh release create "$TAG" release-assets/* --title "Nodus ${VERSION}" --notes-file release-notes.md --latest
+          fi

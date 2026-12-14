@@ -5,10 +5,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-cargo build -p nodus-mobile-ffi --lib --release --target aarch64-apple-ios-sim
-cargo build -p nodus-mobile-ffi --lib --release --target aarch64-apple-ios
+cargo build --locked -p nodus-mobile-ffi --lib --release --target aarch64-apple-ios-sim
+cargo build --locked -p nodus-mobile-ffi --lib --release --target aarch64-apple-ios
 
-cargo run -p nodus-mobile-ffi --features bindgen-cli --bin uniffi-bindgen -- \
+cargo run --locked -p nodus-mobile-ffi --features bindgen-cli --bin uniffi-bindgen -- \
     generate \
     --library target/aarch64-apple-ios-sim/release/libnodus_mobile_ffi.a \
     --language swift \

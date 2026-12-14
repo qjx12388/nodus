@@ -32,7 +32,7 @@ build_abi() {
         "RANLIB_${lower_target}=$NDK_BIN/llvm-ranlib" \
         "CMAKE_TOOLCHAIN_FILE_${lower_target}=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
         "CARGO_TARGET_${upper_target}_LINKER=$NDK_BIN/${clang_prefix}26-clang" \
-        cargo build -p nodus-mobile-ffi --lib --release --target "$target"
+        cargo build --locked -p nodus-mobile-ffi --lib --release --target "$target"
 }
 
 build_abi aarch64-linux-android arm64-v8a aarch64-linux-android
@@ -42,7 +42,7 @@ mkdir -p apps/android/app/src/main/jniLibs/arm64-v8a apps/android/app/src/main/j
 cp target/aarch64-linux-android/release/libnodus_mobile_ffi.so apps/android/app/src/main/jniLibs/arm64-v8a/libnodus_mobile_ffi.so
 cp target/x86_64-linux-android/release/libnodus_mobile_ffi.so apps/android/app/src/main/jniLibs/x86_64/libnodus_mobile_ffi.so
 
-cargo run -p nodus-mobile-ffi --features bindgen-cli --bin uniffi-bindgen -- \
+cargo run --locked -p nodus-mobile-ffi --features bindgen-cli --bin uniffi-bindgen -- \
     generate \
     --library target/aarch64-linux-android/release/libnodus_mobile_ffi.so \
     --language kotlin \
@@ -51,6 +51,11 @@ cargo run -p nodus-mobile-ffi --features bindgen-cli --bin uniffi-bindgen -- \
 printf "sdk.dir=%s\n" "$ANDROID_HOME" > apps/android/local.properties
 
 GRADLE_BIN="${GRADLE_BIN:-gradle}"
-(cd apps/android && "$GRADLE_BIN" assembleDebug --no-daemon)
-
-echo "Built apps/android/app/build/outputs/apk/debug/app-debug.apk"
+BUILD_TYPE="${BUILD_TYPE:-debug}"
+if [[ "$BUILD_TYPE" == "release" ]]; then
+    (cd apps/android && "$GRADLE_BIN" assembleRelease --no-daemon)
+    echo "Built apps/android/app/build/outputs/apk/release/app-release.apk"
+else
+    (cd apps/android && "$GRADLE_BIN" assembleDebug --no-daemon)
+    echo "Built apps/android/app/build/outputs/apk/debug/app-debug.apk"
+fi
