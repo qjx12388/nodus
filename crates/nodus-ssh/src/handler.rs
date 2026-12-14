@@ -278,7 +278,7 @@ impl client::Handler for NodusSshHandler {
 
     async fn server_channel_open_agent_forward(
         &mut self,
-        channel: Channel<Msg>,
+        #[cfg_attr(not(unix), allow(unused_variables))] channel: Channel<Msg>,
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {

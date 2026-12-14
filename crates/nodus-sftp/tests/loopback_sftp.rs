@@ -166,11 +166,16 @@ impl russh_sftp::server::Handler for LocalSftpHandler {
         })
     }
 
-    async fn setstat(&mut self, id: u32, path: String, attrs: FileAttributes) -> Result<Status, Self::Error> {
-        let p = self.resolve(&path);
+    async fn setstat(
+        &mut self,
+        id: u32,
+        #[cfg_attr(not(unix), allow(unused_variables))] path: String,
+        #[cfg_attr(not(unix), allow(unused_variables))] attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
         #[cfg(unix)]
         if let Some(mode) = attrs.permissions {
             use std::os::unix::fs::PermissionsExt;
+            let p = self.resolve(&path);
             let _ = fs::set_permissions(&p, std::fs::Permissions::from_mode(mode & 0o777)).await;
         }
         Ok(Status {

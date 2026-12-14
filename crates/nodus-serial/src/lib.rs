@@ -247,11 +247,10 @@ pub fn attach_serial_stream(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn unix_pseudo_serial_pair_roundtrip_and_line_ending() {
         let (master, mut slave) = tokio_serial::SerialStream::pair().unwrap();
