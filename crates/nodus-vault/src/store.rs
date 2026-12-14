@@ -68,6 +68,18 @@ impl std::fmt::Debug for OpaqueAuthHandle {
 }
 
 impl OpaqueAuthHandle {
+    pub fn unauthenticated(host: EffectiveHostConfig, username: impl Into<String>) -> Self {
+        Self {
+            host,
+            username: username.into(),
+            password: None,
+            private_key_openssh: None,
+            passphrase: None,
+            certificate_openssh: None,
+            fido2_application: None,
+        }
+    }
+
     pub fn password(&self) -> Option<&str> {
         self.password.as_deref()
     }

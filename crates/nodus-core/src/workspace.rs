@@ -74,12 +74,22 @@ impl SplitNode {
         new_host_id: Option<Uuid>,
         new_title: impl Into<String>,
     ) -> Result<Uuid> {
+        self.split_pane_with_id(target_pane_id, Uuid::now_v7(), axis, new_host_id, new_title)
+    }
+
+    pub fn split_pane_with_id(
+        &mut self,
+        target_pane_id: Uuid,
+        new_id: Uuid,
+        axis: SplitAxis,
+        new_host_id: Option<Uuid>,
+        new_title: impl Into<String>,
+    ) -> Result<Uuid> {
         if self.pane_count() >= MAX_SPLIT_PANES {
             return Err(CoreError::MaxSplitPanesReached {
                 max: MAX_SPLIT_PANES,
             });
         }
-        let new_id = Uuid::now_v7();
         let new_leaf = SplitNode::Leaf {
             pane_id: new_id,
             host_id: new_host_id,

@@ -116,6 +116,13 @@ impl TransferQueue {
         self.snapshots.lock().await.values().cloned().collect()
     }
 
+    pub fn try_list_transfers(&self) -> Option<Vec<TransferProgress>> {
+        self.snapshots
+            .try_lock()
+            .ok()
+            .map(|g| g.values().cloned().collect())
+    }
+
     pub async fn pause(&self, id: Uuid) {
         if let Some(c) = self.controls.lock().await.get(&id) {
             c.pause();

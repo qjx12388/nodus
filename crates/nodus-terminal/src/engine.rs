@@ -143,6 +143,7 @@ pub struct TerminalEngine {
     title: Option<String>,
     cwd: Option<String>,
     program_status: ProgramStatus,
+    generation: u64,
 }
 
 impl TerminalEngine {
@@ -168,7 +169,12 @@ impl TerminalEngine {
             title: None,
             cwd: None,
             program_status: ProgramStatus::Idle,
+            generation: 1,
         }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn cols(&self) -> usize {
@@ -197,6 +203,10 @@ impl TerminalEngine {
 
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> FeedOutcome {
         let mut outcome = FeedOutcome::default();
+        if bytes.is_empty() {
+            return outcome;
+        }
+        self.generation = self.generation.wrapping_add(1);
 
         for ev in self.osc.feed(bytes) {
             match ev {
@@ -246,23 +256,53 @@ impl TerminalEngine {
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let cols = cols.max(2);
         let rows = rows.max(1);
+        if self.cols == cols && self.rows == rows {
+            return;
+        }
         self.cols = cols;
         self.rows = rows;
         self.term.resize(TermDimensions { cols, lines: rows });
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn scroll_display(&mut self, delta_lines: i32) {
         if delta_lines != 0 {
             self.term.scroll_display(Scroll::Delta(delta_lines));
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
     pub fn scroll_to_bottom(&mut self) {
-        self.term.scroll_display(Scroll::Bottom);
+        if self.term.grid().display_offset() != 0 {
+            self.term.scroll_display(Scroll::Bottom);
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    /// Scroll viewport so `line` (grid coordinates, negative for scrollback history) sits near center.
+    pub fn scroll_to_line(&mut self, line: i32) {
+        let grid = self.term.grid();
+        let history = grid.history_size() as i32;
+        let current = grid.display_offset() as i32;
+        let target_offset = ((self.rows as i32 / 2) - line).clamp(0, history);
+        let delta = target_offset - current;
+        if delta != 0 {
+            self.term.scroll_display(Scroll::Delta(delta));
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    /// Clear visible viewport and scrollback buffer.
+    pub fn clear_scrollback(&mut self) {
+        let _ = self.feed_bytes(b"\x1b[2J\x1b[3J\x1b[H");
+        self.scroll_to_bottom();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn snapshot(&mut self, theme: &TerminalTheme) -> TerminalGridSnapshot {
-        let rows = self.build_rows(0..self.rows, theme);
+        let display_offset = self.term.grid().display_offset() as i32;
+        let colors = *self.term.renderable_content().colors;
+        let rows = self.build_rows(0..self.rows, &colors, display_offset, theme);
         self.term.reset_damage();
         let content = self.term.renderable_content();
         let cursor_col = content.cursor.point.column.0;
@@ -284,6 +324,8 @@ impl TerminalEngine {
     }
 
     pub fn take_dirty_diff(&mut self, theme: &TerminalTheme) -> TerminalDiffSnapshot {
+        let display_offset = self.term.grid().display_offset() as i32;
+        let colors = *self.term.renderable_content().colors;
         let (full_redraw, dirty_indices): (bool, Vec<usize>) = match self.term.damage() {
             TermDamage::Full => (true, (0..self.rows).collect()),
             TermDamage::Partial(iter) => {
@@ -299,7 +341,7 @@ impl TerminalEngine {
 
         let dirty_rows: Vec<SnapshotRow> = dirty_indices
             .into_iter()
-            .map(|r| self.build_single_row(r, theme))
+            .map(|r| self.build_single_row(r, &colors, display_offset, theme))
             .collect();
         self.term.reset_damage();
 
@@ -358,14 +400,26 @@ impl TerminalEngine {
         Ok(matches)
     }
 
-    fn build_rows(&self, range: std::ops::Range<usize>, theme: &TerminalTheme) -> Vec<SnapshotRow> {
-        range.map(|r| self.build_single_row(r, theme)).collect()
+    fn build_rows(
+        &self,
+        range: std::ops::Range<usize>,
+        colors: &Colors,
+        display_offset: i32,
+        theme: &TerminalTheme,
+    ) -> Vec<SnapshotRow> {
+        range
+            .map(|r| self.build_single_row(r, colors, display_offset, theme))
+            .collect()
     }
 
-    fn build_single_row(&self, viewport_row: usize, theme: &TerminalTheme) -> SnapshotRow {
+    fn build_single_row(
+        &self,
+        viewport_row: usize,
+        colors: &Colors,
+        display_offset: i32,
+        theme: &TerminalTheme,
+    ) -> SnapshotRow {
         let grid = self.term.grid();
-        let display_offset = grid.display_offset() as i32;
-        let colors = self.term.renderable_content().colors;
         let line = Line(viewport_row as i32 - display_offset);
         let row = &grid[line];
 
@@ -653,5 +707,43 @@ fn indexed_color_u32(idx: u8, theme: &TerminalTheme) -> u32 {
             let gray = (8 + (idx - 232) as u32 * 10) & 0xff;
             (gray << 16) | (gray << 8) | gray
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodus_core::find_theme;
+
+    #[test]
+    fn generation_scroll_to_line_and_clear_scrollback_work() {
+        let mut eng = TerminalEngine::new(40, 4, 200);
+        let g0 = eng.generation();
+        eng.feed_bytes(&[]);
+        assert_eq!(eng.generation(), g0);
+
+        for i in 0..20 {
+            eng.feed_bytes(format!("line-{i}\r\n").as_bytes());
+        }
+        assert!(eng.generation() > g0);
+
+        let matches = eng.search_scrollback("line-2", false).unwrap();
+        assert_eq!(matches.len(), 1);
+        eng.scroll_to_line(matches[0].line);
+        let theme = find_theme("termius-dark").unwrap();
+        let snap = eng.snapshot(&theme);
+        let rendered: Vec<String> = snap
+            .lines
+            .iter()
+            .map(|r| r.cells.iter().map(|c| c.ch).collect::<String>())
+            .collect();
+        assert!(rendered.iter().any(|l| l.contains("line-2")));
+
+        eng.clear_scrollback();
+        let cleared = eng.snapshot(&theme);
+        assert!(cleared
+            .lines
+            .iter()
+            .all(|r| !r.cells.iter().map(|c| c.ch).collect::<String>().contains("line-2")));
     }
 }

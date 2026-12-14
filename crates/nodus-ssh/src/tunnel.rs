@@ -249,6 +249,15 @@ impl TunnelManager {
 
     pub async fn stats(&self) -> Vec<TunnelStatsSnapshot> {
         let guard = self.active.lock().await;
+        Self::snapshot_map(&guard)
+    }
+
+    pub fn try_stats(&self) -> Option<Vec<TunnelStatsSnapshot>> {
+        let guard = self.active.try_lock().ok()?;
+        Some(Self::snapshot_map(&guard))
+    }
+
+    fn snapshot_map(guard: &HashMap<Uuid, ActiveTunnel>) -> Vec<TunnelStatsSnapshot> {
         guard
             .values()
             .map(|t| TunnelStatsSnapshot {

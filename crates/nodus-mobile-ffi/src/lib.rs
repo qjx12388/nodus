@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use nodus_ai::{AiClient, AiProviderConfig, AutocompleteEngine, SecretRedactor};
@@ -144,6 +145,7 @@ pub struct MobileCloudReport {
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct MobileTerminalSnapshot {
+    pub seq: u64,
     pub cols: u32,
     pub rows: u32,
     pub cursor_row: u32,
@@ -975,6 +977,7 @@ pub struct MobileTerminalSession {
     sink: Arc<Mutex<MobileSink>>,
     status: Arc<Mutex<String>>,
     cwd: Arc<Mutex<Option<String>>>,
+    generation: Arc<AtomicU64>,
 }
 
 #[uniffi::export]
@@ -997,6 +1000,7 @@ impl MobileTerminalSession {
             sink: Arc::new(Mutex::new(MobileSink::None)),
             status: Arc::new(Mutex::new("Ready (Local Emulator)".into())),
             cwd: Arc::new(Mutex::new(None)),
+            generation: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -1018,11 +1022,13 @@ impl MobileTerminalSession {
         let sink = Arc::new(Mutex::new(MobileSink::None));
         let status = Arc::new(Mutex::new("Connecting...".into()));
         let cwd = Arc::new(Mutex::new(None));
+        let generation = Arc::new(AtomicU64::new(1));
 
         let engine_p = Arc::clone(&engine);
         let sink_p = Arc::clone(&sink);
         let status_p = Arc::clone(&status);
         let cwd_p = Arc::clone(&cwd);
+        let gen_p = Arc::clone(&generation);
 
         core.runtime.spawn(async move {
             let rx_out = match eff.protocol {
@@ -1033,10 +1039,12 @@ impl MobileTerminalSession {
                         Ok(sess) => {
                             *sink_p.lock().unwrap() = MobileSink::Telnet(sess.cmd_sender());
                             *status_p.lock().unwrap() = "Connected (Telnet)".into();
+                            gen_p.fetch_add(1, Ordering::Release);
                             sess.rx_output
                         }
                         Err(e) => {
                             *status_p.lock().unwrap() = format!("Disconnected: {e}");
+                            gen_p.fetch_add(1, Ordering::Release);
                             return;
                         }
                     }
@@ -1056,20 +1064,24 @@ impl MobileTerminalSession {
                                 Ok(sess) => {
                                     *sink_p.lock().unwrap() = MobileSink::Mosh(sess.cmd_sender());
                                     *status_p.lock().unwrap() = "Connected (Mosh)".into();
+                                    gen_p.fetch_add(1, Ordering::Release);
                                     sess.rx_output
                                 }
                                 Err(e) => {
                                     *status_p.lock().unwrap() = format!("Disconnected: {e}");
+                                    gen_p.fetch_add(1, Ordering::Release);
                                     return;
                                 }
                             },
                             Err(e) => {
                                 *status_p.lock().unwrap() = format!("Disconnected: {e}");
+                                gen_p.fetch_add(1, Ordering::Release);
                                 return;
                             }
                         },
                         Err(e) => {
                             *status_p.lock().unwrap() = format!("Disconnected: {e}");
+                            gen_p.fetch_add(1, Ordering::Release);
                             return;
                         }
                     }
@@ -1091,16 +1103,19 @@ impl MobileTerminalSession {
                                 Ok(shell) => {
                                     *sink_p.lock().unwrap() = MobileSink::Ssh(shell.input_sender());
                                     *status_p.lock().unwrap() = "Connected (SSH)".into();
+                                    gen_p.fetch_add(1, Ordering::Release);
                                     shell.rx_output
                                 }
                                 Err(e) => {
                                     *status_p.lock().unwrap() = format!("Disconnected: {e}");
+                                    gen_p.fetch_add(1, Ordering::Release);
                                     return;
                                 }
                             }
                         }
                         Err(e) => {
                             *status_p.lock().unwrap() = format!("Disconnected: {e}");
+                            gen_p.fetch_add(1, Ordering::Release);
                             return;
                         }
                     }
@@ -1108,8 +1123,17 @@ impl MobileTerminalSession {
             };
 
             let mut rx = rx_out;
+            let mut batch = Vec::with_capacity(8192);
             while let Some(chunk) = rx.recv().await {
-                let outcome = engine_p.lock().unwrap().feed_bytes(&chunk);
+                batch.clear();
+                batch.extend_from_slice(&chunk);
+                while batch.len() < 65_536 {
+                    match rx.try_recv() {
+                        Ok(more) => batch.extend_from_slice(&more),
+                        Err(_) => break,
+                    }
+                }
+                let outcome = engine_p.lock().unwrap().feed_bytes(&batch);
                 if let Some(c) = outcome.cwd {
                     *cwd_p.lock().unwrap() = Some(c);
                 }
@@ -1127,8 +1151,10 @@ impl MobileTerminalSession {
                         MobileSink::None => {}
                     }
                 }
+                gen_p.fetch_add(1, Ordering::Release);
             }
             *status_p.lock().unwrap() = "Disconnected".into();
+            gen_p.fetch_add(1, Ordering::Release);
         });
 
         Ok(Self {
@@ -1137,17 +1163,25 @@ impl MobileTerminalSession {
             sink,
             status,
             cwd,
+            generation,
         })
     }
 
     pub fn feed_raw_bytes(&self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
         let outcome = self.engine.lock().unwrap().feed_bytes(&bytes);
         if let Some(c) = outcome.cwd {
             *self.cwd.lock().unwrap() = Some(c);
         }
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     pub fn send_input(&self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
         match &*self.sink.lock().unwrap() {
             MobileSink::Ssh(tx) => {
                 let _ = tx.send(ShellCommand::Input(bytes));
@@ -1160,6 +1194,7 @@ impl MobileTerminalSession {
             }
             MobileSink::None => {
                 let _ = self.engine.lock().unwrap().feed_bytes(&bytes);
+                self.generation.fetch_add(1, Ordering::Release);
             }
         }
     }
@@ -1195,6 +1230,7 @@ impl MobileTerminalSession {
         let c = cols.max(20) as usize;
         let r = rows.max(6) as usize;
         self.engine.lock().unwrap().resize(c, r);
+        self.generation.fetch_add(1, Ordering::Release);
         match &*self.sink.lock().unwrap() {
             MobileSink::Ssh(tx) => {
                 let _ = tx.send(ShellCommand::Resize {
@@ -1218,8 +1254,21 @@ impl MobileTerminalSession {
         }
     }
 
+    pub fn snapshot_if_dirty(&self, last_seq: u64, theme_id: String) -> Option<MobileTerminalSnapshot> {
+        let seq = self.generation.load(Ordering::Acquire);
+        if seq == last_seq {
+            return None;
+        }
+        Some(self.build_snapshot(seq, &theme_id))
+    }
+
     pub fn snapshot_lines(&self, theme_id: String) -> MobileTerminalSnapshot {
-        let theme = find_theme(&theme_id).unwrap_or_else(|| find_theme("termius-dark").unwrap());
+        let seq = self.generation.load(Ordering::Acquire);
+        self.build_snapshot(seq, &theme_id)
+    }
+
+    fn build_snapshot(&self, seq: u64, theme_id: &str) -> MobileTerminalSnapshot {
+        let theme = find_theme(theme_id).unwrap_or_else(|| find_theme("termius-dark").unwrap());
         let snap = self.engine.lock().unwrap().snapshot(&theme);
         let lines = snap
             .lines
@@ -1232,6 +1281,7 @@ impl MobileTerminalSession {
             })
             .collect();
         MobileTerminalSnapshot {
+            seq,
             cols: snap.cols as u32,
             rows: snap.rows as u32,
             cursor_row: snap.cursor_row as u32,
@@ -1250,6 +1300,7 @@ impl MobileTerminalSession {
         let _ = &self.runtime;
         *self.sink.lock().unwrap() = MobileSink::None;
         *self.status.lock().unwrap() = "Disconnected".into();
+        self.generation.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -1638,8 +1689,13 @@ mod tests {
         assert!(!core.suggest_commands(Some(vid), None, "sys".into()).is_empty());
 
         let term = MobileTerminalSession::new_emulator(80, 24);
+        let first = term.snapshot_if_dirty(0, "termius-dark".into()).unwrap();
+        assert!(term.snapshot_if_dirty(first.seq, "termius-dark".into()).is_none());
         term.feed_raw_bytes(b"Hello Nodus Mobile\r\n".to_vec());
-        let snap = term.snapshot_lines("termius-dark".into());
+        let snap = term
+            .snapshot_if_dirty(first.seq, "termius-dark".into())
+            .expect("dirty snapshot after output");
+        assert!(snap.seq > first.seq);
         assert!(snap.lines[0].contains("Hello Nodus Mobile"));
     }
 }
