@@ -31,9 +31,15 @@ pub struct SftpView {
     right_path_input: Entity<InputState>,
     mkdir_input: Entity<InputState>,
     chmod_input: Entity<InputState>,
+    filter_input: Entity<InputState>,
     selected_left: Option<String>,
     selected_right: Option<String>,
     show_bookmarks: bool,
+    show_hidden: bool,
+    in_flight_ops: usize,
+    pending_left_path: Option<String>,
+    pending_right_path: Option<String>,
+    cached_transfers: Vec<TransferProgress>,
     _subs: Vec<gpui::Subscription>,
 }
 
@@ -65,6 +71,7 @@ impl SftpView {
             inp.set_value("0644", window, cx);
             inp
         });
+        let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files..."));
 
         let sub_l = cx.subscribe_in(&left_path_input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
@@ -78,6 +85,11 @@ impl SftpView {
                 this.navigate(PaneSide::Right, path, window, cx);
             }
         });
+        let sub_f = cx.subscribe_in(&filter_input, window, |_, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
 
         Self {
             desktop_state,
@@ -87,62 +99,113 @@ impl SftpView {
             right_path_input,
             mkdir_input,
             chmod_input,
+            filter_input,
             selected_left: None,
             selected_right: None,
             show_bookmarks: false,
-            _subs: vec![sub_l, sub_r],
+            show_hidden: false,
+            in_flight_ops: 0,
+            pending_left_path: None,
+            pending_right_path: None,
+            cached_transfers: Vec::new(),
+            _subs: vec![sub_l, sub_r, sub_f],
+        }
+    }
+
+    fn sync_transfers_cache(&mut self) {
+        if let Some(list) = self.desktop_state.lock().unwrap().transfer_queue.try_list_transfers() {
+            self.cached_transfers = list;
         }
     }
 
     fn navigate(&mut self, side: PaneSide, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let rt = Arc::clone(&self.desktop_state.lock().unwrap().runtime);
-        let mut st = self.sftp_state.lock().unwrap();
-        let target = match side {
-            PaneSide::Left => &mut st.left_target,
-            PaneSide::Right => &mut st.right_target,
+        let target = {
+            let st = self.sftp_state.lock().unwrap();
+            match side {
+                PaneSide::Left => st.left_target.clone(),
+                PaneSide::Right => st.right_target.clone(),
+            }
         };
-        let entries_res = match target {
-            SftpPaneTarget::Local(p) => {
+        match target {
+            SftpPaneTarget::Local(_) => {
                 let new_p = PathBuf::from(&path);
-                match list_local_dir(&new_p) {
+                let res = list_local_dir(&new_p);
+                let mut st = self.sftp_state.lock().unwrap();
+                match res {
                     Ok(rows) => {
-                        *p = new_p;
-                        Ok(rows)
+                        match side {
+                            PaneSide::Left => {
+                                st.left_target = SftpPaneTarget::Local(new_p);
+                                st.left_entries = rows;
+                                self.left_path_input.update(cx, |i, cx| i.set_value(&path, window, cx));
+                            }
+                            PaneSide::Right => {
+                                st.right_target = SftpPaneTarget::Local(new_p);
+                                st.right_entries = rows;
+                                self.right_path_input.update(cx, |i, cx| i.set_value(&path, window, cx));
+                            }
+                        }
+                        st.status_message = None;
                     }
-                    Err(e) => Err(e),
+                    Err(e) => {
+                        st.status_message = Some(format!("Navigate error: {e}"));
+                    }
                 }
+                cx.notify();
             }
-            SftpPaneTarget::Remote { path: cur, client, .. } => {
-                let c = Arc::clone(client);
+            SftpPaneTarget::Remote { client, host_label, .. } => {
+                self.in_flight_ops += 1;
+                cx.notify();
+                let (tx, rx) = tokio::sync::oneshot::channel();
                 let p_req = path.clone();
-                match rt.block_on(async move { c.read_dir(&p_req).await }) {
-                    Ok(raw) => {
-                        *cur = path.clone();
-                        Ok(remote_entries_to_rows(&raw, &path))
+                let c = Arc::clone(&client);
+                rt.spawn(async move {
+                    let res = c
+                        .read_dir(&p_req)
+                        .await
+                        .map(|raw| remote_entries_to_rows(&raw, &p_req))
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(res);
+                });
+                cx.spawn(async move |weak, cx| {
+                    if let Ok(res) = rx.await {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.in_flight_ops = this.in_flight_ops.saturating_sub(1);
+                            let mut st = this.sftp_state.lock().unwrap();
+                            match res {
+                                Ok(rows) => {
+                                    let updated = SftpPaneTarget::Remote {
+                                        host_label,
+                                        path: path.clone(),
+                                        client,
+                                    };
+                                    match side {
+                                        PaneSide::Left => {
+                                            st.left_target = updated;
+                                            st.left_entries = rows;
+                                            this.pending_left_path = Some(path);
+                                        }
+                                        PaneSide::Right => {
+                                            st.right_target = updated;
+                                            st.right_entries = rows;
+                                            this.pending_right_path = Some(path);
+                                        }
+                                    }
+                                    st.status_message = None;
+                                }
+                                Err(e) => {
+                                    st.status_message = Some(format!("Navigate error: {e}"));
+                                }
+                            }
+                            this.desktop_state.lock().unwrap().bump_ui_epoch();
+                            cx.notify();
+                        });
                     }
-                    Err(e) => Err(anyhow::Error::from(e)),
-                }
-            }
-        };
-        match entries_res {
-            Ok(rows) => {
-                match side {
-                    PaneSide::Left => {
-                        st.left_entries = rows;
-                        self.left_path_input.update(cx, |i, cx| i.set_value(&path, window, cx));
-                    }
-                    PaneSide::Right => {
-                        st.right_entries = rows;
-                        self.right_path_input.update(cx, |i, cx| i.set_value(&path, window, cx));
-                    }
-                }
-                st.status_message = None;
-            }
-            Err(e) => {
-                st.status_message = Some(format!("Navigate error: {e}"));
+                })
+                .detach();
             }
         }
-        cx.notify();
     }
 
     fn refresh_both(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -154,7 +217,7 @@ impl SftpView {
         self.navigate(PaneSide::Right, rp, window, cx);
     }
 
-    fn transfer_selected(&mut self, from: PaneSide, window: &mut Window, cx: &mut Context<Self>) {
+    fn transfer_selected(&mut self, from: PaneSide, _window: &mut Window, cx: &mut Context<Self>) {
         let selected_opt = match from {
             PaneSide::Left => self.selected_left.clone(),
             PaneSide::Right => self.selected_right.clone(),
@@ -182,8 +245,13 @@ impl SftpView {
         };
 
         let dst_path = join_target_path(&dst_target, &file_name);
-        let res = rt.block_on(async move {
-            match (src_target, dst_target) {
+        self.in_flight_ops += 1;
+        self.sftp_state.lock().unwrap().status_message = Some(format!("Transferring {file_name}..."));
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = match (src_target, dst_target) {
                 (SftpPaneTarget::Local(_), SftpPaneTarget::Remote { client, .. }) => queue
                     .upload_file(&client, PathBuf::from(src_path).as_path(), &dst_path, false, policy, None)
                     .await
@@ -200,17 +268,25 @@ impl SftpView {
                     .await
                     .map(|_| ()),
                 _ => Ok(()),
-            }
+            };
+            let _ = tx.send(res.map_err(|e| e.to_string()));
         });
 
-        {
-            let mut st = self.sftp_state.lock().unwrap();
-            st.status_message = Some(match res {
-                Ok(()) => format!("Transferred {file_name}"),
-                Err(e) => format!("Transfer failed: {e}"),
-            });
-        }
-        self.refresh_both(window, cx);
+        cx.spawn(async move |weak, cx| {
+            if let Ok(res) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.in_flight_ops = this.in_flight_ops.saturating_sub(1);
+                    this.sftp_state.lock().unwrap().status_message = Some(match res {
+                        Ok(()) => format!("Transferred {file_name}"),
+                        Err(e) => format!("Transfer failed: {e}"),
+                    });
+                    this.sync_transfers_cache();
+                    this.desktop_state.lock().unwrap().bump_ui_epoch();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn mkdir_side(&mut self, side: PaneSide, window: &mut Window, cx: &mut Context<Self>) {
@@ -227,19 +303,61 @@ impl SftpView {
             }
         };
         let new_path = join_target_path(&target, &name);
-        let res = match target {
-            SftpPaneTarget::Local(_) => std::fs::create_dir_all(&new_path).map_err(anyhow::Error::from),
-            SftpPaneTarget::Remote { client, .. } => {
-                rt.block_on(async move { client.mkdir_all(&new_path).await.map_err(anyhow::Error::from) })
+        match target {
+            SftpPaneTarget::Local(_) => {
+                if let Err(e) = std::fs::create_dir_all(&new_path) {
+                    self.sftp_state.lock().unwrap().status_message = Some(e.to_string());
+                } else {
+                    self.mkdir_input.update(cx, |i, cx| i.set_value("", window, cx));
+                    self.refresh_both(window, cx);
+                }
+                cx.notify();
             }
-        };
-        if let Err(e) = res {
-            self.sftp_state.lock().unwrap().status_message = Some(e.to_string());
-        } else {
-            self.mkdir_input.update(cx, |i, cx| i.set_value("", window, cx));
-            self.refresh_both(window, cx);
+            SftpPaneTarget::Remote { client, path, host_label } => {
+                self.mkdir_input.update(cx, |i, cx| i.set_value("", window, cx));
+                self.in_flight_ops += 1;
+                cx.notify();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rt.spawn(async move {
+                    let res = async {
+                        client.mkdir_all(&new_path).await?;
+                        let raw = client.read_dir(&path).await?;
+                        Ok::<_, nodus_sftp::SftpError>(remote_entries_to_rows(&raw, &path))
+                    }
+                    .await
+                    .map_err(|e| e.to_string());
+                    let _ = tx.send((res, path, host_label, client));
+                });
+                cx.spawn(async move |weak, cx| {
+                    if let Ok((res, path, host_label, client)) = rx.await {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.in_flight_ops = this.in_flight_ops.saturating_sub(1);
+                            let mut st = this.sftp_state.lock().unwrap();
+                            match res {
+                                Ok(rows) => {
+                                    let t = SftpPaneTarget::Remote { host_label, path, client };
+                                    match side {
+                                        PaneSide::Left => {
+                                            st.left_target = t;
+                                            st.left_entries = rows;
+                                        }
+                                        PaneSide::Right => {
+                                            st.right_target = t;
+                                            st.right_entries = rows;
+                                        }
+                                    }
+                                    st.status_message = Some("Created directory".into());
+                                }
+                                Err(e) => st.status_message = Some(e),
+                            }
+                            this.desktop_state.lock().unwrap().bump_ui_epoch();
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
         }
-        cx.notify();
     }
 
     fn delete_selected(&mut self, side: PaneSide, window: &mut Window, cx: &mut Context<Self>) {
@@ -258,26 +376,66 @@ impl SftpView {
                 PaneSide::Right => st.right_target.clone(),
             }
         };
-        let res = match target {
+        match target {
             SftpPaneTarget::Local(_) => {
                 let pb = PathBuf::from(&p);
-                if pb.is_dir() {
-                    std::fs::remove_dir_all(pb).map_err(anyhow::Error::from)
+                let res = if pb.is_dir() {
+                    std::fs::remove_dir_all(pb)
                 } else {
-                    std::fs::remove_file(pb).map_err(anyhow::Error::from)
+                    std::fs::remove_file(pb)
+                };
+                if let Err(e) = res {
+                    self.sftp_state.lock().unwrap().status_message = Some(e.to_string());
                 }
+                self.refresh_both(window, cx);
             }
-            SftpPaneTarget::Remote { client, .. } => {
-                rt.block_on(async move { client.remove_recursive(&p).await.map_err(anyhow::Error::from) })
+            SftpPaneTarget::Remote { client, path, host_label } => {
+                self.in_flight_ops += 1;
+                cx.notify();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rt.spawn(async move {
+                    let res = async {
+                        client.remove_recursive(&p).await?;
+                        let raw = client.read_dir(&path).await?;
+                        Ok::<_, nodus_sftp::SftpError>(remote_entries_to_rows(&raw, &path))
+                    }
+                    .await
+                    .map_err(|e| e.to_string());
+                    let _ = tx.send((res, path, host_label, client));
+                });
+                cx.spawn(async move |weak, cx| {
+                    if let Ok((res, path, host_label, client)) = rx.await {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.in_flight_ops = this.in_flight_ops.saturating_sub(1);
+                            let mut st = this.sftp_state.lock().unwrap();
+                            match res {
+                                Ok(rows) => {
+                                    let t = SftpPaneTarget::Remote { host_label, path, client };
+                                    match side {
+                                        PaneSide::Left => {
+                                            st.left_target = t;
+                                            st.left_entries = rows;
+                                        }
+                                        PaneSide::Right => {
+                                            st.right_target = t;
+                                            st.right_entries = rows;
+                                        }
+                                    }
+                                    st.status_message = Some("Deleted entry".into());
+                                }
+                                Err(e) => st.status_message = Some(e),
+                            }
+                            this.desktop_state.lock().unwrap().bump_ui_epoch();
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
-        };
-        if let Err(e) = res {
-            self.sftp_state.lock().unwrap().status_message = Some(e.to_string());
         }
-        self.refresh_both(window, cx);
     }
 
-    fn chmod_selected(&mut self, side: PaneSide, window: &mut Window, cx: &mut Context<Self>) {
+    fn chmod_selected(&mut self, side: PaneSide, _window: &mut Window, cx: &mut Context<Self>) {
         let mode_str = self.chmod_input.read(cx).value().trim().to_string();
         let Ok(mode) = u32::from_str_radix(mode_str.trim_start_matches("0o"), 8) else {
             self.sftp_state.lock().unwrap().status_message = Some("Invalid octal mode (e.g. 0755)".into());
@@ -299,14 +457,48 @@ impl SftpView {
                 PaneSide::Right => st.right_target.clone(),
             }
         };
-        if let SftpPaneTarget::Remote { client, .. } = target {
-            let res = rt.block_on(async move { client.chmod(&p, mode).await });
-            if let Err(e) = res {
-                self.sftp_state.lock().unwrap().status_message = Some(e.to_string());
-            } else {
-                self.sftp_state.lock().unwrap().status_message = Some(format!("chmod {mode:o} applied"));
-                self.refresh_both(window, cx);
-            }
+        if let SftpPaneTarget::Remote { client, path, host_label } = target {
+            self.in_flight_ops += 1;
+            cx.notify();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            rt.spawn(async move {
+                let res = async {
+                    client.chmod(&p, mode).await?;
+                    let raw = client.read_dir(&path).await?;
+                    Ok::<_, nodus_sftp::SftpError>(remote_entries_to_rows(&raw, &path))
+                }
+                .await
+                .map_err(|e| e.to_string());
+                let _ = tx.send((res, path, host_label, client));
+            });
+            cx.spawn(async move |weak, cx| {
+                if let Ok((res, path, host_label, client)) = rx.await {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.in_flight_ops = this.in_flight_ops.saturating_sub(1);
+                        let mut st = this.sftp_state.lock().unwrap();
+                        match res {
+                            Ok(rows) => {
+                                let t = SftpPaneTarget::Remote { host_label, path, client };
+                                match side {
+                                    PaneSide::Left => {
+                                        st.left_target = t;
+                                        st.left_entries = rows;
+                                    }
+                                    PaneSide::Right => {
+                                        st.right_target = t;
+                                        st.right_entries = rows;
+                                    }
+                                }
+                                st.status_message = Some(format!("chmod {mode:o} applied"));
+                            }
+                            Err(e) => st.status_message = Some(e),
+                        }
+                        this.desktop_state.lock().unwrap().bump_ui_epoch();
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -348,33 +540,48 @@ impl SftpView {
 
 impl Render for SftpView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let _ = window;
+        if let Some(lp) = self.pending_left_path.take() {
+            self.left_path_input.update(cx, |i, cx| i.set_value(&lp, window, cx));
+        }
+        if let Some(rp) = self.pending_right_path.take() {
+            self.right_path_input.update(cx, |i, cx| i.set_value(&rp, window, cx));
+        }
+        self.sync_transfers_cache();
+
+        let filter_q = self.filter_input.read(cx).value().trim().to_lowercase();
+        let show_hidden = self.show_hidden;
+        let filter_rows = |rows: Vec<SftpEntryRow>| -> Vec<SftpEntryRow> {
+            rows.into_iter()
+                .filter(|r| {
+                    (show_hidden || !r.name.starts_with('.'))
+                        && (filter_q.is_empty() || r.name.to_lowercase().contains(&filter_q))
+                })
+                .collect()
+        };
+
         let (title, left_target, right_target, left_rows, right_rows, bookmarks, policy, status_msg) = {
             let st = self.sftp_state.lock().unwrap();
             (
                 st.title.clone(),
                 st.left_target.clone(),
                 st.right_target.clone(),
-                clone_rows(&st.left_entries),
-                clone_rows(&st.right_entries),
+                filter_rows(clone_rows(&st.left_entries)),
+                filter_rows(clone_rows(&st.right_entries)),
                 st.bookmarks.clone(),
                 st.conflict_policy,
                 st.status_message.clone(),
             )
         };
 
-        let (transfers, ssh_hosts) = {
+        let transfers = self.cached_transfers.clone();
+        let ssh_hosts = {
             let ds = self.desktop_state.lock().unwrap();
-            let tq = Arc::clone(&ds.transfer_queue);
-            let transfers = ds.runtime.block_on(async move { tq.list_transfers().await });
-            let hosts = ds
-                .active_vault_id
+            ds.active_vault_id
                 .and_then(|vid| ds.store.lock().unwrap().as_ref().and_then(|s| s.list_hosts(vid).ok()))
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|h| h.protocol == nodus_core::ProtocolKind::Ssh)
-                .collect::<Vec<_>>();
-            (transfers, hosts)
+                .collect::<Vec<_>>()
         };
 
         let left_title = target_label(&left_target);
@@ -424,7 +631,22 @@ impl Render for SftpView {
                                         };
                                         cx.notify();
                                     })),
-                            ),
+                            )
+                            .child(
+                                Button::new("sftp-hidden-btn")
+                                    .compact()
+                                    .when(self.show_hidden, |b| b.primary())
+                                    .when(!self.show_hidden, |b| b.ghost())
+                                    .label(if self.show_hidden { "Dotfiles ON" } else { "Dotfiles" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_hidden = !this.show_hidden;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().w(px(140.)).child(Input::new(&self.filter_input)))
+                            .when(self.in_flight_ops > 0, |el| {
+                                el.child(div().text_xs().text_color(cx.theme().warning).child("Working..."))
+                            }),
                     )
                     .child(
                         h_flex()
@@ -530,6 +752,18 @@ impl Render for SftpView {
                                     }))
                                     .child(div().flex_1().child(Input::new(&self.left_path_input)))
                                     .child(
+                                        Button::new("left-home")
+                                            .compact()
+                                            .ghost()
+                                            .label("~")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let home = dirs::home_dir()
+                                                    .map(|p| p.to_string_lossy().to_string())
+                                                    .unwrap_or_else(|| ".".into());
+                                                this.navigate(PaneSide::Left, home, window, cx);
+                                            })),
+                                    )
+                                    .child(
                                         Button::new("left-up")
                                             .compact()
                                             .ghost()
@@ -539,6 +773,17 @@ impl Render for SftpView {
                                                 this.navigate(PaneSide::Left, parent_path(&cur), window, cx);
                                             })),
                                     ),
+                            )
+                            .child(
+                                h_flex()
+                                    .px_2()
+                                    .py_0p5()
+                                    .justify_between()
+                                    .bg(cx.theme().tab_bar)
+                                    .border_b_1()
+                                    .border_color(cx.theme().border)
+                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Name"))
+                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Mode · Size")),
                             )
                             .child(
                                 v_flex()
@@ -667,6 +912,15 @@ impl Render for SftpView {
                                     .child(div().text_xs().font_bold().child(right_title))
                                     .child(div().flex_1().child(Input::new(&self.right_path_input)))
                                     .child(
+                                        Button::new("right-home")
+                                            .compact()
+                                            .ghost()
+                                            .label("~")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.navigate(PaneSide::Right, ".".into(), window, cx);
+                                            })),
+                                    )
+                                    .child(
                                         Button::new("right-up")
                                             .compact()
                                             .ghost()
@@ -676,6 +930,17 @@ impl Render for SftpView {
                                                 this.navigate(PaneSide::Right, parent_path(&cur), window, cx);
                                             })),
                                     ),
+                            )
+                            .child(
+                                h_flex()
+                                    .px_2()
+                                    .py_0p5()
+                                    .justify_between()
+                                    .bg(cx.theme().tab_bar)
+                                    .border_b_1()
+                                    .border_color(cx.theme().border)
+                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Name"))
+                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Mode · Size")),
                             )
                             .child(
                                 v_flex()
@@ -795,7 +1060,7 @@ fn render_transfer_row(
                             .on_click(move |_, _, _| {
                                 let d = ds1.lock().unwrap();
                                 let q = Arc::clone(&d.transfer_queue);
-                                d.runtime.block_on(q.pause(id));
+                                d.runtime.spawn(async move { q.pause(id).await });
                             }),
                     )
                 })
@@ -808,7 +1073,7 @@ fn render_transfer_row(
                             .on_click(move |_, _, _| {
                                 let d = ds2.lock().unwrap();
                                 let q = Arc::clone(&d.transfer_queue);
-                                d.runtime.block_on(q.resume(id));
+                                d.runtime.spawn(async move { q.resume(id).await });
                             }),
                     )
                 })
@@ -826,7 +1091,7 @@ fn render_transfer_row(
                                 .on_click(move |_, _, _| {
                                     let d = ds3.lock().unwrap();
                                     let q = Arc::clone(&d.transfer_queue);
-                                    d.runtime.block_on(q.cancel(id));
+                                    d.runtime.spawn(async move { q.cancel(id).await });
                                 }),
                         )
                     },

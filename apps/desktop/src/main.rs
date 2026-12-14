@@ -88,11 +88,28 @@ mod tests {
             crate::state::TabKind::Workspace { workspace_id } => *workspace_id,
             _ => unreachable!(),
         };
-        for _ in 1..16 {
-            ds.split_focused_pane(ws_id, SplitAxis::Horizontal, None)
+        for i in 1..16 {
+            let new_pid = ds
+                .split_focused_pane(ws_id, SplitAxis::Horizontal, None)
                 .unwrap();
+            assert_eq!(ds.panes.get(&new_pid).unwrap().pane_id, new_pid, "split pane {i} ID must match map key");
         }
         assert!(ds.split_focused_pane(ws_id, SplitAxis::Vertical, None).is_err());
+
+        // Quick Connect parsing & font zoom
+        assert_eq!(
+            DesktopState::parse_quick_connect("ubuntu@10.0.1.24:2222"),
+            Some((Some("ubuntu".into()), "10.0.1.24".into(), 2222, nodus_core::ProtocolKind::Ssh))
+        );
+        assert_eq!(
+            DesktopState::parse_quick_connect("mosh admin@edge.internal -p 2202"),
+            Some((Some("admin".into()), "edge.internal".into(), 2202, nodus_core::ProtocolKind::Mosh))
+        );
+        assert_eq!(DesktopState::parse_quick_connect("prod-filter"), None);
+        ds.zoom_font(2.0);
+        assert!((ds.prefs.font_size - 15.5).abs() < 0.01);
+        ds.reset_font();
+        assert!((ds.prefs.font_size - 13.5).abs() < 0.01);
 
         // Language & key helpers
         assert_eq!(detect_language_from_path("/etc/nginx/nginx.conf"), "ini");

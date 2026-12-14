@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
@@ -77,26 +77,53 @@ impl NodusRootView {
             )
         });
 
-        // 30fps background tick waking live terminal output, tunnel counters, asciicast replay & auto-lock
+        // Demand-driven 60fps wakeup loop: repaints only when ui_epoch changes, replay advances,
+        // auto-lock triggers, or live port-forward byte counters tick (1 Hz).
+        let mut last_ui_epoch = desktop_state.lock().unwrap().ui_epoch();
+        let mut last_auto_lock_check = Instant::now();
+        let mut last_tunnel_tick = Instant::now();
         cx.spawn(async move |weak_self, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(33))
+                .timer(Duration::from_millis(16))
                 .await;
             let keep_going = weak_self
                 .update(cx, |this, cx| {
-                    let (theme, need_auto_lock) = {
+                    let now = Instant::now();
+                    let check_auto = now.duration_since(last_auto_lock_check) >= Duration::from_secs(1);
+                    let check_tunnels = now.duration_since(last_tunnel_tick) >= Duration::from_secs(1);
+
+                    let (theme, cur_epoch, need_auto_lock, has_tunnels, in_tunnels_view) = {
                         let mut ds = this.desktop_state.lock().unwrap();
-                        let locked = ds.check_auto_lock();
-                        (ds.current_theme(), locked)
+                        let locked = if check_auto {
+                            last_auto_lock_check = now;
+                            ds.check_auto_lock()
+                        } else {
+                            false
+                        };
+                        let active_tunnels = if check_tunnels {
+                            last_tunnel_tick = now;
+                            !ds.tunnel_stats().is_empty()
+                        } else {
+                            false
+                        };
+                        (
+                            ds.current_theme(),
+                            ds.ui_epoch(),
+                            locked,
+                            active_tunnels,
+                            matches!(ds.vault_section, crate::state::VaultSection::PortForwarding),
+                        )
                     };
-                    if need_auto_lock {
+
+                    let replay_ticked = this.vault_view.update(cx, |v, _| v.tick_replay(&theme));
+                    if cur_epoch != last_ui_epoch
+                        || need_auto_lock
+                        || replay_ticked
+                        || (has_tunnels && in_tunnels_view)
+                    {
+                        last_ui_epoch = cur_epoch;
                         cx.notify();
-                        return;
                     }
-                    this.vault_view.update(cx, |v, _| {
-                        v.tick_replay(&theme);
-                    });
-                    cx.notify();
                 })
                 .is_ok();
             if !keep_going {
@@ -127,6 +154,7 @@ impl NodusRootView {
     fn ensure_workspace_view(
         &mut self,
         workspace_id: Uuid,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<WorkspaceView> {
         if let Some(v) = self.workspace_views.get(&workspace_id) {
@@ -134,7 +162,7 @@ impl NodusRootView {
         }
         let ds = Arc::clone(&self.desktop_state);
         let refresh = self.make_refresh(cx);
-        let ent = cx.new(|_| WorkspaceView::new(ds, workspace_id, refresh));
+        let ent = cx.new(|cx| WorkspaceView::new(ds, workspace_id, refresh, window, cx));
         self.workspace_views.insert(workspace_id, ent.clone());
         ent
     }
@@ -240,11 +268,63 @@ impl NodusRootView {
                     cx.notify();
                 }
             }
-            "s" => {
+            "s" if !m.shift => {
                 if let Some(TabKind::RemoteEditor { editor_id }) = active_kind
                     && let Some(ed) = self.editor_views.get(&editor_id).cloned()
                 {
                     ed.update(cx, |e, cx| e.save(cx));
+                }
+            }
+            "s" if m.shift => {
+                if let Some(TabKind::Workspace { workspace_id }) = active_kind {
+                    let mut ds = self.desktop_state.lock().unwrap();
+                    if let Some(w) = ds.workspaces.get_mut(&workspace_id) {
+                        w.snippets_open = !w.snippets_open;
+                    }
+                    ds.bump_ui_epoch();
+                    cx.notify();
+                }
+            }
+            "b" if m.shift => {
+                if let Some(TabKind::Workspace { workspace_id }) = active_kind {
+                    let mut ds = self.desktop_state.lock().unwrap();
+                    if let Some(w) = ds.workspaces.get_mut(&workspace_id) {
+                        let leaves = w.root.leaf_ids();
+                        w.multiexec_enabled = !w.multiexec_enabled;
+                        if w.multiexec_enabled && w.multiexec_selected.is_empty() {
+                            w.multiexec_selected.extend(leaves);
+                        }
+                    }
+                    ds.bump_ui_epoch();
+                    cx.notify();
+                }
+            }
+            "f" if m.shift => {
+                if let Some(TabKind::Workspace { workspace_id }) = active_kind {
+                    let mut ds = self.desktop_state.lock().unwrap();
+                    if let Some(w) = ds.workspaces.get_mut(&workspace_id) {
+                        w.focus_mode = !w.focus_mode;
+                    }
+                    ds.bump_ui_epoch();
+                    cx.notify();
+                }
+            }
+            "+" | "=" => {
+                self.desktop_state.lock().unwrap().zoom_font(1.0);
+                cx.notify();
+            }
+            "-" | "_" => {
+                self.desktop_state.lock().unwrap().zoom_font(-1.0);
+                cx.notify();
+            }
+            "0" => {
+                self.desktop_state.lock().unwrap().reset_font();
+                cx.notify();
+            }
+            k if matches!(k, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") => {
+                if let Ok(n) = k.parse::<usize>() {
+                    self.desktop_state.lock().unwrap().select_tab_index(n - 1);
+                    cx.notify();
                 }
             }
             _ => {}
@@ -278,7 +358,7 @@ impl Render for NodusRootView {
         let content = match active_kind {
             TabKind::Vaults => self.vault_view.clone().into_any_element(),
             TabKind::Workspace { workspace_id } => {
-                self.ensure_workspace_view(workspace_id, cx).into_any_element()
+                self.ensure_workspace_view(workspace_id, window, cx).into_any_element()
             }
             TabKind::Sftp { sftp_id } => self
                 .ensure_sftp_view(sftp_id, window, cx)

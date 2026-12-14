@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -7,8 +8,9 @@ use anyhow::{Context as _, Result, anyhow};
 use chrono::Utc;
 use nodus_core::{
     EffectiveHostConfig, Host, HostGroup, Identity, KeyAlgorithm, KnownHost, LogBookmark,
-    MAX_SPLIT_PANES, PortForwardRule, ProtocolKind, SessionLogMeta, Snippet, SnippetPackage,
-    SplitAxis, SplitNode, SshKeyRecord, TerminalTheme, VaultEntity, builtin_themes, find_theme,
+    MAX_SPLIT_PANES, MoshOptions, PortForwardRule, ProtocolKind, SerialOptions, SessionLogMeta,
+    Snippet, SnippetPackage, SplitAxis, SplitNode, SshKeyRecord, SshOverrides, TelnetOptions,
+    TerminalTheme, VaultEntity, builtin_themes, find_theme,
 };
 use nodus_crypto::{KdfParams, MasterKek, RecoveryKey};
 use nodus_mosh::{MoshCmd, MoshSession, bootstrap_mosh};
@@ -26,7 +28,7 @@ use nodus_sync::{
     AuditEventRecord, HostShareEvent, LiveShareHost, LoginPayload, RegisterPayload, SyncClient,
     SyncEngine, TeamMember, TeamSummary, TotpEnrollInfo,
 };
-use nodus_ai::{AiClient, AiCompletion, AiProviderConfig, AutocompleteEngine, SecretRedactor};
+use nodus_ai::{AiProviderConfig, AutocompleteEngine};
 use nodus_cloud::{CloudEndpointOverrides, CloudSyncReport, sync_integration_live};
 use nodus_core::{CloudCredentials, CloudIntegration, IpPreference, Vault, VaultKind, VaultRole};
 use nodus_crypto::{create_vault_key_grant, rotate_vault_key, VaultKey, VaultMemberTarget};
@@ -177,10 +179,24 @@ pub struct LiveTerminalPane {
     pub cwd: Arc<Mutex<Option<String>>>,
     pub recorder: Arc<Mutex<Option<SessionRecorder>>>,
     pub share_mirror_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+    pub render_epoch: Arc<AtomicU64>,
+    pub ui_epoch: Arc<AtomicU64>,
     pub last_dirty_at: Arc<Mutex<Instant>>,
 }
 
 impl LiveTerminalPane {
+    #[inline]
+    pub fn render_epoch(&self) -> u64 {
+        self.render_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn bump_dirty(&self) {
+        self.render_epoch.fetch_add(1, Ordering::Release);
+        self.ui_epoch.fetch_add(1, Ordering::Release);
+        *self.last_dirty_at.lock().unwrap() = Instant::now();
+    }
+
     pub fn snapshot(&self, theme: &TerminalTheme) -> TerminalGridSnapshot {
         self.engine.lock().unwrap().snapshot(theme)
     }
@@ -192,6 +208,7 @@ impl LiveTerminalPane {
             let _ = r.record_input(&bytes);
         }
         self.sink.lock().unwrap().send_bytes(bytes);
+        self.bump_dirty();
     }
 
     pub fn resize(&self, cols: usize, rows: usize) {
@@ -200,6 +217,7 @@ impl LiveTerminalPane {
             .lock()
             .unwrap()
             .resize(cols.min(u16::MAX as usize) as u16, rows.min(u16::MAX as usize) as u16);
+        self.bump_dirty();
     }
 
     pub fn paste_text(&self, text: &str) {
@@ -213,6 +231,7 @@ pub struct WorkspaceTabState {
     pub root: SplitNode,
     pub focused_pane: Uuid,
     pub focus_mode: bool,
+    pub snippets_open: bool,
     pub multiexec_enabled: bool,
     pub multiexec_selected: HashSet<Uuid>,
     pub live_share_url: Option<String>,
@@ -320,6 +339,8 @@ impl AuthPrompter for DesktopNoopPrompter {
     }
 }
 
+type AutocompleteCache = (Uuid, Option<Uuid>, Vec<String>, Vec<Snippet>);
+
 /// Core shared state for `nodus-desktop`.
 pub struct DesktopState {
     pub runtime: Arc<tokio::runtime::Runtime>,
@@ -351,6 +372,9 @@ pub struct DesktopState {
     pub sync_audit_verified: Option<(bool, usize, String)>,
     pub sync_totp_enroll: Option<TotpEnrollInfo>,
     pub active_live_shares: HashMap<Uuid, Arc<LiveShareHost>>,
+    pub ui_epoch: Arc<AtomicU64>,
+    autocomplete_cache: Mutex<Option<AutocompleteCache>>,
+    cached_tunnel_stats: Mutex<Vec<nodus_ssh::TunnelStatsSnapshot>>,
 }
 
 impl DesktopState {
@@ -416,7 +440,36 @@ impl DesktopState {
             sync_audit_verified: None,
             sync_totp_enroll: None,
             active_live_shares: HashMap::new(),
+            ui_epoch: Arc::new(AtomicU64::new(1)),
+            autocomplete_cache: Mutex::new(None),
+            cached_tunnel_stats: Mutex::new(Vec::new()),
         })
+    }
+
+    #[inline]
+    pub fn ui_epoch(&self) -> u64 {
+        self.ui_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn bump_ui_epoch(&self) {
+        self.ui_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn invalidate_autocomplete_cache(&self) {
+        *self.autocomplete_cache.lock().unwrap() = None;
+    }
+
+    pub fn zoom_font(&mut self, delta: f32) {
+        self.prefs.font_size = (self.prefs.font_size + delta).clamp(10.0, 28.0);
+        let _ = save_preferences(&self.paths, &self.prefs);
+        self.bump_ui_epoch();
+    }
+
+    pub fn reset_font(&mut self) {
+        self.prefs.font_size = 13.5;
+        let _ = save_preferences(&self.paths, &self.prefs);
+        self.bump_ui_epoch();
     }
 
     pub fn is_initialized(&self) -> bool {
@@ -444,6 +497,7 @@ impl DesktopState {
     pub fn set_theme(&mut self, theme_id: &str) {
         self.prefs.theme_id = theme_id.to_string();
         let _ = save_preferences(&self.paths, &self.prefs);
+        self.bump_ui_epoch();
     }
 
     pub fn import_custom_theme_json(&mut self, json: &str) -> Result<TerminalTheme> {
@@ -549,6 +603,8 @@ impl DesktopState {
             store.lock();
         }
         self.first_run_recovery_key = None;
+        self.invalidate_autocomplete_cache();
+        self.bump_ui_epoch();
     }
 
     pub fn touch_activity(&mut self) {
@@ -573,6 +629,14 @@ impl DesktopState {
     pub fn select_tab(&mut self, tab_id: Uuid) {
         if self.tabs.iter().any(|t| t.id == tab_id) {
             self.active_tab_id = tab_id;
+            self.bump_ui_epoch();
+        }
+    }
+
+    pub fn select_tab_index(&mut self, idx: usize) {
+        if let Some(tab) = self.tabs.get(idx) {
+            self.active_tab_id = tab.id;
+            self.bump_ui_epoch();
         }
     }
 
@@ -602,13 +666,14 @@ impl DesktopState {
                 let next_idx = idx.saturating_sub(1);
                 self.active_tab_id = self.tabs[next_idx].id;
             }
+            self.bump_ui_epoch();
         }
     }
 
     /// Open a brand new Workspace tab connected to `host_id` (or Local shell if `None`).
     pub fn open_workspace_for_host(&mut self, host_id: Option<Uuid>) -> Result<Uuid> {
-        let pane = self.spawn_pane_for_host(host_id)?;
-        let pane_id = pane.pane_id;
+        let pane_id = Uuid::now_v7();
+        let pane = self.spawn_pane_for_host_with_id(pane_id, host_id)?;
         let title = pane.title.clone();
         let accent = pane.group_accent;
         self.panes.insert(pane_id, pane);
@@ -622,6 +687,7 @@ impl DesktopState {
             },
             focused_pane: pane_id,
             focus_mode: false,
+            snippets_open: false,
             multiexec_enabled: false,
             multiexec_selected: HashSet::from([pane_id]),
             live_share_url: None,
@@ -643,7 +709,283 @@ impl DesktopState {
         });
         self.active_tab_id = tab_id;
         self.touch_activity();
+        self.bump_ui_epoch();
         Ok(tab_id)
+    }
+
+    /// Parse `[ssh|mosh|telnet] [user@]host[:port] [-p port]` into `(user, host, port, proto)`.
+    pub fn parse_quick_connect(raw: &str) -> Option<(Option<String>, String, u16, ProtocolKind)> {
+        let tokens: Vec<&str> = raw.split_whitespace().collect();
+        if tokens.is_empty() {
+            return None;
+        }
+        let mut idx = 0;
+        let proto = match tokens[0].to_ascii_lowercase().as_str() {
+            "ssh" => {
+                idx += 1;
+                ProtocolKind::Ssh
+            }
+            "mosh" => {
+                idx += 1;
+                ProtocolKind::Mosh
+            }
+            "telnet" => {
+                idx += 1;
+                ProtocolKind::Telnet
+            }
+            _ => ProtocolKind::Ssh,
+        };
+        if idx >= tokens.len() {
+            return None;
+        }
+        let target_tok = tokens[idx];
+        idx += 1;
+        let has_explicit_marker = idx > 1 || target_tok.contains('@') || target_tok.contains(':');
+        if !has_explicit_marker && target_tok != "localhost" && !target_tok.contains('.') {
+            return None;
+        }
+
+        let (user, host_port) = if let Some((u, rest)) = target_tok.split_once('@') {
+            if u.is_empty() || rest.is_empty() {
+                return None;
+            }
+            (Some(u.to_string()), rest)
+        } else {
+            (None, target_tok)
+        };
+
+        let mut port_override: Option<u16> = None;
+        let host = if host_port.starts_with('[') {
+            if let Some((h, rest)) = host_port.strip_prefix('[').and_then(|s| s.split_once(']')) {
+                if let Some(p_str) = rest.strip_prefix(':') {
+                    port_override = p_str.parse::<u16>().ok();
+                }
+                h.to_string()
+            } else {
+                return None;
+            }
+        } else if let Some((h, p_str)) = host_port.rsplit_once(':')
+            && let Ok(p) = p_str.parse::<u16>()
+        {
+            port_override = Some(p);
+            h.to_string()
+        } else {
+            host_port.to_string()
+        };
+
+        if host.is_empty() {
+            return None;
+        }
+
+        while idx + 1 < tokens.len() {
+            if tokens[idx] == "-p"
+                && let Ok(p) = tokens[idx + 1].parse::<u16>()
+            {
+                port_override = Some(p);
+            }
+            idx += 1;
+        }
+
+        let default_port = if proto == ProtocolKind::Telnet { 23 } else { 22 };
+        Some((user, host, port_override.unwrap_or(default_port), proto))
+    }
+
+    pub fn open_quick_connect(&mut self, raw: &str, save_to_vault: bool) -> Result<Uuid> {
+        let (user, address, port, protocol) = Self::parse_quick_connect(raw)
+            .ok_or_else(|| anyhow!("Use format [ssh|mosh|telnet] [user@]host[:port]"))?;
+        let vid = self
+            .active_vault_id
+            .ok_or_else(|| anyhow!("unlock vault first"))?;
+
+        let label = match &user {
+            Some(u) => format!("{u}@{address}"),
+            None => address.clone(),
+        };
+
+        if save_to_vault {
+            let hid = {
+                let mut guard = self.store.lock().unwrap();
+                let store = guard.as_mut().ok_or_else(|| anyhow!("vault is locked"))?;
+                let hlc = store.next_hlc()?;
+                let mut host = Host {
+                    id: Uuid::now_v7(),
+                    vault_id: vid,
+                    group_id: None,
+                    label: label.clone(),
+                    address: address.clone(),
+                    protocol,
+                    username_override: user.clone(),
+                    identity_id: None,
+                    jump_chain: None,
+                    proxy: None,
+                    ssh: SshOverrides {
+                        port: Some(port),
+                        ..Default::default()
+                    },
+                    mosh: MoshOptions::default(),
+                    telnet: TelnetOptions {
+                        port,
+                        ..Default::default()
+                    },
+                    serial: SerialOptions::default(),
+                    terminal_theme_id: None,
+                    startup_snippet_id: None,
+                    env: BTreeMap::new(),
+                    tags: vec!["quick-connect".into()],
+                    notes: String::new(),
+                    cloud_origin: None,
+                    stale: false,
+                    updated_hlc: hlc,
+                    deleted: false,
+                };
+                if protocol != ProtocolKind::Ssh {
+                    host.ssh.port = None;
+                }
+                let hid = host.id;
+                store.put_entity(VaultEntity::Host(host))?;
+                hid
+            };
+            return self.open_workspace_for_host(Some(hid));
+        }
+
+        // Transient direct connect without saving host entry
+        let guard = self.store.lock().unwrap();
+        let store = guard.as_ref().ok_or_else(|| anyhow!("vault is locked"))?;
+        let khs = Arc::new(RwLock::new(store.list_known_hosts(vid)?));
+        drop(guard);
+
+        let transient_host = Host {
+            id: Uuid::now_v7(),
+            vault_id: vid,
+            group_id: None,
+            label: label.clone(),
+            address,
+            protocol,
+            username_override: user.clone(),
+            identity_id: None,
+            jump_chain: None,
+            proxy: None,
+            ssh: SshOverrides {
+                port: Some(port),
+                ..Default::default()
+            },
+            mosh: MoshOptions::default(),
+            telnet: TelnetOptions {
+                port,
+                ..Default::default()
+            },
+            serial: SerialOptions::default(),
+            terminal_theme_id: None,
+            startup_snippet_id: None,
+            env: BTreeMap::new(),
+            tags: vec![],
+            notes: String::new(),
+            cloud_origin: None,
+            stale: false,
+            updated_hlc: nodus_core::HlcTimestamp::now("quick"),
+            deleted: false,
+        };
+        let eff = EffectiveHostConfig::resolve(&transient_host, &HashMap::new())?;
+        let default_user = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "root".into());
+        let handle = OpaqueAuthHandle::unauthenticated(eff.clone(), user.unwrap_or(default_user));
+
+        let pane_id = Uuid::now_v7();
+        let pane = Arc::new(LiveTerminalPane {
+            pane_id,
+            host_id: None,
+            title: label.clone(),
+            protocol,
+            group_accent: None,
+            theme_override: None,
+            engine: Arc::new(Mutex::new(TerminalEngine::new(100, 32, 10_000))),
+            sink: Arc::new(Mutex::new(SessionInputSink::Disconnected)),
+            ssh_conn: Arc::new(Mutex::new(None)),
+            sftp_client: Arc::new(Mutex::new(None)),
+            status: Arc::new(Mutex::new(ConnectionStatus::Connecting)),
+            status_badge: Arc::new(Mutex::new(ProgramStatus::Idle)),
+            cwd: Arc::new(Mutex::new(None)),
+            recorder: Arc::new(Mutex::new(None)),
+            share_mirror_tx: Arc::new(Mutex::new(None)),
+            render_epoch: Arc::new(AtomicU64::new(1)),
+            ui_epoch: Arc::clone(&self.ui_epoch),
+            last_dirty_at: Arc::new(Mutex::new(Instant::now())),
+        });
+        self.spawn_remote_protocol_task(
+            Arc::clone(&pane),
+            transient_host,
+            eff,
+            vec![handle],
+            khs,
+            None,
+            Arc::clone(&self.store),
+        );
+        self.panes.insert(pane_id, pane);
+
+        let ws_id = Uuid::now_v7();
+        self.workspaces.insert(
+            ws_id,
+            WorkspaceTabState {
+                root: SplitNode::Leaf {
+                    pane_id,
+                    host_id: None,
+                    title: label.clone(),
+                },
+                focused_pane: pane_id,
+                focus_mode: false,
+                snippets_open: false,
+                multiexec_enabled: false,
+                multiexec_selected: HashSet::from([pane_id]),
+                live_share_url: None,
+                live_share_session_id: None,
+                live_share_spectators_only: true,
+            },
+        );
+        let tab_id = Uuid::now_v7();
+        self.tabs.push(DesktopTab {
+            id: tab_id,
+            title: label,
+            pinned: false,
+            group_accent: None,
+            program_status: ProgramStatus::Idle,
+            kind: TabKind::Workspace {
+                workspace_id: ws_id,
+            },
+        });
+        self.active_tab_id = tab_id;
+        self.touch_activity();
+        self.bump_ui_epoch();
+        Ok(tab_id)
+    }
+
+    pub fn duplicate_host(&mut self, host_id: Uuid) -> Result<Uuid> {
+        let vid = self
+            .active_vault_id
+            .ok_or_else(|| anyhow!("unlock vault first"))?;
+        let mut guard = self.store.lock().unwrap();
+        let store = guard.as_mut().ok_or_else(|| anyhow!("vault is locked"))?;
+        let mut host = store.get_host(vid, host_id)?;
+        let new_id = Uuid::now_v7();
+        host.id = new_id;
+        host.label = format!("{} (copy)", host.label);
+        host.cloud_origin = None;
+        host.updated_hlc = store.next_hlc()?;
+        store.put_entity(VaultEntity::Host(host))?;
+        self.bump_ui_epoch();
+        Ok(new_id)
+    }
+
+    pub fn reconnect_pane(&mut self, pane_id: Uuid) -> Result<()> {
+        let host_id = self
+            .panes
+            .get(&pane_id)
+            .ok_or_else(|| anyhow!("pane not found"))?
+            .host_id;
+        let replacement = self.spawn_pane_for_host_with_id(pane_id, host_id)?;
+        self.panes.insert(pane_id, replacement);
+        self.bump_ui_epoch();
+        Ok(())
     }
 
     pub fn split_focused_pane(
@@ -662,26 +1004,19 @@ impl DesktopState {
             return Err(anyhow!("maximum split pane limit ({MAX_SPLIT_PANES}) reached"));
         }
 
-        let pane = self.spawn_pane_for_host(host_id)?;
-        let new_pane_id = pane.pane_id;
+        let created_id = Uuid::now_v7();
+        let pane = self.spawn_pane_for_host_with_id(created_id, host_id)?;
         let new_title = pane.title.clone();
-        self.panes.insert(new_pane_id, pane);
+        self.panes.insert(created_id, pane);
 
         let ws = self.workspaces.get_mut(&workspace_id).unwrap();
         let target = ws.focused_pane;
-        let created_id = ws
-            .root
-            .split_pane(target, axis, host_id, &new_title)?;
-        // Move our `LiveTerminalPane` to match `created_id` so the tree leaf matches map key.
-        if let Some(mut moved) = self.panes.remove(&new_pane_id) {
-            if let Some(inner) = Arc::get_mut(&mut moved) {
-                inner.pane_id = created_id;
-            }
-            self.panes.insert(created_id, moved);
-        }
+        ws.root
+            .split_pane_with_id(target, created_id, axis, host_id, &new_title)?;
         ws.focused_pane = created_id;
         ws.multiexec_selected.insert(created_id);
         ws.focus_mode = false;
+        self.bump_ui_epoch();
         Ok(created_id)
     }
 
@@ -698,6 +1033,7 @@ impl DesktopState {
         {
             ws.focused_pane = first;
         }
+        self.bump_ui_epoch();
         Ok(())
     }
 
@@ -805,8 +1141,11 @@ impl DesktopState {
         Ok(tab_id)
     }
 
-    fn spawn_pane_for_host(&self, host_id: Option<Uuid>) -> Result<Arc<LiveTerminalPane>> {
-        let pane_id = Uuid::now_v7();
+    fn spawn_pane_for_host_with_id(
+        &self,
+        pane_id: Uuid,
+        host_id: Option<Uuid>,
+    ) -> Result<Arc<LiveTerminalPane>> {
         let engine = Arc::new(Mutex::new(TerminalEngine::new(100, 32, 10_000)));
         let sink = Arc::new(Mutex::new(SessionInputSink::Disconnected));
         let ssh_conn = Arc::new(Mutex::new(None));
@@ -815,6 +1154,8 @@ impl DesktopState {
         let status_badge = Arc::new(Mutex::new(ProgramStatus::Idle));
         let cwd = Arc::new(Mutex::new(None));
         let recorder = Arc::new(Mutex::new(None));
+        let render_epoch = Arc::new(AtomicU64::new(1));
+        let ui_epoch = Arc::clone(&self.ui_epoch);
         let last_dirty_at = Arc::new(Mutex::new(Instant::now()));
 
         if let Some(hid) = host_id {
@@ -868,6 +1209,8 @@ impl DesktopState {
                 cwd: Arc::clone(&cwd),
                 recorder: Arc::clone(&recorder),
                 share_mirror_tx: Arc::new(Mutex::new(None)),
+                render_epoch: Arc::clone(&render_epoch),
+                ui_epoch: Arc::clone(&ui_epoch),
                 last_dirty_at: Arc::clone(&last_dirty_at),
             });
 
@@ -910,6 +1253,8 @@ impl DesktopState {
             cwd,
             recorder,
             share_mirror_tx: Arc::new(Mutex::new(None)),
+            render_epoch,
+            ui_epoch,
             last_dirty_at,
         });
 
@@ -941,6 +1286,7 @@ impl DesktopState {
                         Ok(pty) => {
                             *pane.sink.lock().unwrap() = SessionInputSink::Local(pty.cmd_sender());
                             *pane.status.lock().unwrap() = ConnectionStatus::Connected;
+                            pane.bump_dirty();
                             if let Some(cmd) = startup_cmd {
                                 let _ = pty.cmd_sender().send(PtyCmd::Input(format!("{cmd}\r").into_bytes()));
                             }
@@ -949,6 +1295,7 @@ impl DesktopState {
                         Err(e) => {
                             *pane.status.lock().unwrap() =
                                 ConnectionStatus::Disconnected(e.to_string());
+                            pane.bump_dirty();
                         }
                     }
                 }
@@ -957,11 +1304,13 @@ impl DesktopState {
                         Ok(sess) => {
                             *pane.sink.lock().unwrap() = SessionInputSink::Telnet(sess.cmd_sender());
                             *pane.status.lock().unwrap() = ConnectionStatus::Connected;
+                            pane.bump_dirty();
                             pump_output(pane, sess.rx_output, store_ref, logs_dir).await;
                         }
                         Err(e) => {
                             *pane.status.lock().unwrap() =
                                 ConnectionStatus::Disconnected(e.to_string());
+                            pane.bump_dirty();
                         }
                     }
                 }
@@ -969,11 +1318,13 @@ impl DesktopState {
                     Ok(sess) => {
                         *pane.sink.lock().unwrap() = SessionInputSink::Serial(sess.cmd_sender());
                         *pane.status.lock().unwrap() = ConnectionStatus::Connected;
+                        pane.bump_dirty();
                         pump_output(pane, sess.rx_output, store_ref, logs_dir).await;
                     }
                     Err(e) => {
                         *pane.status.lock().unwrap() =
                             ConnectionStatus::Disconnected(e.to_string());
+                        pane.bump_dirty();
                     }
                 },
                 ProtocolKind::Mosh => {
@@ -994,22 +1345,26 @@ impl DesktopState {
                                             SessionInputSink::Mosh(sess.cmd_sender());
                                         *pane.ssh_conn.lock().unwrap() = Some(conn);
                                         *pane.status.lock().unwrap() = ConnectionStatus::Connected;
+                                        pane.bump_dirty();
                                         pump_output(pane, sess.rx_output, store_ref, logs_dir).await;
                                     }
                                     Err(e) => {
                                         *pane.status.lock().unwrap() =
                                             ConnectionStatus::Disconnected(e.to_string());
+                                        pane.bump_dirty();
                                     }
                                 },
                                 Err(e) => {
                                     *pane.status.lock().unwrap() =
                                         ConnectionStatus::Disconnected(e.to_string());
+                                    pane.bump_dirty();
                                 }
                             }
                         }
                         Err(e) => {
                             *pane.status.lock().unwrap() =
                                 ConnectionStatus::Disconnected(e.to_string());
+                            pane.bump_dirty();
                         }
                     }
                 }
@@ -1030,6 +1385,7 @@ impl DesktopState {
                                     *pane.sink.lock().unwrap() = SessionInputSink::Ssh(tx.clone());
                                     *pane.ssh_conn.lock().unwrap() = Some(Arc::clone(&conn));
                                     *pane.status.lock().unwrap() = ConnectionStatus::Connected;
+                                    pane.bump_dirty();
                                     if let Some(cmd) = startup_cmd {
                                         let _ = tx.send(nodus_ssh::ShellCommand::Input(
                                             format!("{cmd}\r").into_bytes(),
@@ -1043,12 +1399,14 @@ impl DesktopState {
                                 Err(e) => {
                                     *pane.status.lock().unwrap() =
                                         ConnectionStatus::Disconnected(e.to_string());
+                                    pane.bump_dirty();
                                 }
                             }
                         }
                         Err(e) => {
                             *pane.status.lock().unwrap() =
                                 ConnectionStatus::Disconnected(e.to_string());
+                            pane.bump_dirty();
                         }
                     }
                 }
@@ -1337,6 +1695,24 @@ impl DesktopState {
         Ok(())
     }
 
+    pub fn list_vault_counts(&self) -> (usize, usize, usize, usize, usize, usize) {
+        let Some(vid) = self.active_vault_id else {
+            return (0, 0, 0, 0, 0, 0);
+        };
+        let guard = self.store.lock().unwrap();
+        let Some(store) = guard.as_ref().filter(|s| s.is_unlocked()) else {
+            return (0, 0, 0, 0, 0, 0);
+        };
+        let hosts = store.list_hosts(vid).map(|v| v.len()).unwrap_or(0);
+        let keys_idents = store.list_keys(vid).map(|v| v.len()).unwrap_or(0)
+            + store.list_identities(vid).map(|v| v.len()).unwrap_or(0);
+        let tunnels = store.list_tunnels(vid).map(|v| v.len()).unwrap_or(0);
+        let snippets = store.list_snippets(vid).map(|v| v.len()).unwrap_or(0);
+        let known_hosts = store.list_known_hosts(vid).map(|v| v.len()).unwrap_or(0);
+        let logs = store.list_session_logs().map(|v| v.len()).unwrap_or(0);
+        (hosts, keys_idents, tunnels, snippets, known_hosts, logs)
+    }
+
     pub fn list_vault_snapshot(&self) -> Option<VaultSnapshot> {
         let vid = self.active_vault_id?;
         let guard = self.store.lock().unwrap();
@@ -1360,8 +1736,12 @@ impl DesktopState {
     }
 
     pub fn tunnel_stats(&self) -> Vec<nodus_ssh::TunnelStatsSnapshot> {
-        let tm = Arc::clone(&self.tunnel_manager);
-        self.runtime.block_on(async move { tm.stats().await })
+        if let Some(fresh) = self.tunnel_manager.try_stats() {
+            let mut cache = self.cached_tunnel_stats.lock().unwrap();
+            *cache = fresh.clone();
+            return fresh;
+        }
+        self.cached_tunnel_stats.lock().unwrap().clone()
     }
 
     pub fn sync_auth(&mut self, server_url: &str, email: &str, password: &str, totp_code: Option<String>, register: bool) -> Result<()> {
@@ -1887,24 +2267,33 @@ impl DesktopState {
             && store.is_unlocked()
         {
             let _ = store.record_host_command(vid, hid, trimmed);
+            self.invalidate_autocomplete_cache();
         }
     }
 
     pub fn autocomplete_ghost(&self, host_id: Option<Uuid>, prefix: &str) -> Option<String> {
-        let vid = self.active_vault_id;
+        let vid = self.active_vault_id?;
+        if let Some((c_vid, c_hid, hist, snips)) = self.autocomplete_cache.lock().unwrap().as_ref()
+            && *c_vid == vid
+            && *c_hid == host_id
+        {
+            return AutocompleteEngine::ghost_suffix(prefix, hist, snips);
+        }
         let (history, snippets) = {
             let guard = self.store.lock().unwrap();
-            match (guard.as_ref(), vid) {
-                (Some(store), Some(v)) if store.is_unlocked() => (
+            match guard.as_ref() {
+                Some(store) if store.is_unlocked() => (
                     host_id
-                        .and_then(|h| store.list_host_commands(v, h, 50).ok())
+                        .and_then(|h| store.list_host_commands(vid, h, 50).ok())
                         .unwrap_or_default(),
-                    store.list_snippets(v).unwrap_or_default(),
+                    store.list_snippets(vid).unwrap_or_default(),
                 ),
-                _ => (Vec::new(), Vec::new()),
+                _ => return None,
             }
         };
-        AutocompleteEngine::ghost_suffix(prefix, &history, &snippets)
+        let ghost = AutocompleteEngine::ghost_suffix(prefix, &history, &snippets);
+        *self.autocomplete_cache.lock().unwrap() = Some((vid, host_id, history, snippets));
+        ghost
     }
 
     pub fn resolve_ai_provider(&self) -> Result<AiProviderConfig> {
@@ -1958,21 +2347,6 @@ impl DesktopState {
             })
         }
     }
-
-    pub fn ai_command_from_prompt(&self, os_hint: &str, prompt: &str) -> Result<AiCompletion> {
-        let _ = SecretRedactor::redact(prompt);
-        let provider = self.resolve_ai_provider()?;
-        Ok(self.runtime.block_on(async {
-            AiClient::command_from_prompt(&provider, os_hint, prompt).await
-        })?)
-    }
-
-    pub fn ai_explain_error(&self, excerpt: &str) -> Result<AiCompletion> {
-        let provider = self.resolve_ai_provider()?;
-        Ok(self.runtime.block_on(async {
-            AiClient::explain_error(&provider, excerpt).await
-        })?)
-    }
 }
 
 async fn pump_output(
@@ -1982,18 +2356,27 @@ async fn pump_output(
     _logs_dir: PathBuf,
 ) {
     let started_at = Utc::now();
+    let mut batch = Vec::with_capacity(8192);
     while let Some(chunk) = rx_output.recv().await {
+        batch.clear();
+        batch.extend_from_slice(&chunk);
+        while batch.len() < 65_536 {
+            match rx_output.try_recv() {
+                Ok(more) => batch.extend_from_slice(&more),
+                Err(_) => break,
+            }
+        }
         if let Ok(mut rec) = pane.recorder.lock()
             && let Some(r) = rec.as_mut()
         {
-            let _ = r.record_output(&chunk);
+            let _ = r.record_output(&batch);
         }
         if let Ok(mirror) = pane.share_mirror_tx.lock()
             && let Some(tx) = mirror.as_ref()
         {
-            let _ = tx.send(chunk.clone());
+            let _ = tx.send(batch.clone());
         }
-        let outcome = pane.engine.lock().unwrap().feed_bytes(&chunk);
+        let outcome = pane.engine.lock().unwrap().feed_bytes(&batch);
         if let Some(cwd) = outcome.cwd {
             *pane.cwd.lock().unwrap() = Some(cwd);
         }
@@ -2003,10 +2386,11 @@ async fn pump_output(
         for reply in outcome.pty_replies {
             pane.sink.lock().unwrap().send_bytes(reply);
         }
-        *pane.last_dirty_at.lock().unwrap() = Instant::now();
+        pane.bump_dirty();
     }
 
     *pane.status.lock().unwrap() = ConnectionStatus::Disconnected("Session ended".into());
+    pane.bump_dirty();
     if let Ok(mut rec_guard) = pane.recorder.lock()
         && let Some(mut rec) = rec_guard.take()
     {

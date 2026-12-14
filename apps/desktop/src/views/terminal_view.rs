@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +13,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
+use nodus_ai::{AiClient, SecretRedactor};
 use nodus_terminal::{
     CellStyleFlags, CursorStyleKind, KeyModifiers, ScrollbackMatch, TerminalGridSnapshot,
     TerminalKey,
@@ -31,6 +32,34 @@ struct GridLayoutMetrics {
     rows: usize,
 }
 
+#[derive(Clone)]
+struct CachedFontMetrics {
+    font_family: String,
+    font_size_bits: u32,
+    cell_w: Pixels,
+    line_h: Pixels,
+    base_font: gpui::Font,
+}
+
+#[derive(Clone)]
+struct CachedGridState {
+    epoch: u64,
+    theme_id: String,
+    cols: usize,
+    rows: usize,
+    snapshot: Arc<TerminalGridSnapshot>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RunStyleKey {
+    fg: u32,
+    bold: bool,
+    italic: bool,
+    dim: bool,
+    underline: bool,
+    strikethrough: bool,
+}
+
 pub struct TerminalView {
     desktop_state: Arc<Mutex<DesktopState>>,
     workspace_id: Uuid,
@@ -41,6 +70,7 @@ pub struct TerminalView {
     search_matches: Vec<ScrollbackMatch>,
     selected_match: usize,
     ai_open: bool,
+    ai_loading: bool,
     ai_input: Entity<InputState>,
     ai_output: Option<String>,
     typed_line: String,
@@ -49,7 +79,9 @@ pub struct TerminalView {
     sel_anchor: Option<(usize, usize)>,
     sel_head: Option<(usize, usize)>,
     metrics: Rc<Cell<GridLayoutMetrics>>,
-    last_snapshot: Arc<Mutex<Option<TerminalGridSnapshot>>>,
+    font_cache: Rc<RefCell<Option<CachedFontMetrics>>>,
+    grid_cache: Rc<RefCell<Option<CachedGridState>>>,
+    last_snapshot: Arc<Mutex<Option<Arc<TerminalGridSnapshot>>>>,
     notice: Option<String>,
     _subs: Vec<gpui::Subscription>,
 }
@@ -87,6 +119,7 @@ impl TerminalView {
                     .unwrap_or_default();
                 this.search_matches = res;
                 this.selected_match = 0;
+                this.jump_to_selected_match();
                 cx.notify();
             }
         });
@@ -105,6 +138,7 @@ impl TerminalView {
             search_matches: Vec::new(),
             selected_match: 0,
             ai_open: false,
+            ai_loading: false,
             ai_input,
             ai_output: None,
             typed_line: String::new(),
@@ -113,9 +147,18 @@ impl TerminalView {
             sel_anchor: None,
             sel_head: None,
             metrics: Rc::new(Cell::new(GridLayoutMetrics::default())),
+            font_cache: Rc::new(RefCell::new(None)),
+            grid_cache: Rc::new(RefCell::new(None)),
             last_snapshot: Arc::new(Mutex::new(None)),
             notice: None,
             _subs: vec![sub_search, sub_focus],
+        }
+    }
+
+    fn jump_to_selected_match(&self) {
+        if let Some(m) = self.search_matches.get(self.selected_match) {
+            self.pane.engine.lock().unwrap().scroll_to_line(m.line);
+            self.pane.bump_dirty();
         }
     }
 
@@ -141,27 +184,56 @@ impl TerminalView {
 
     fn run_ai_prompt(&mut self, cx: &mut Context<Self>) {
         let prompt = self.ai_input.read(cx).value().trim().to_string();
-        if prompt.is_empty() {
+        if prompt.is_empty() || self.ai_loading {
             return;
         }
-        let res = self
-            .desktop_state
-            .lock()
-            .unwrap()
-            .ai_command_from_prompt("Linux/macOS POSIX shell", &prompt);
-        match res {
-            Ok(comp) => {
-                self.ai_output = Some(comp.content.trim().to_string());
-                self.notice = Some(format!("AI ready ({} redactions)", comp.redactions_applied));
+        let _ = SecretRedactor::redact(&prompt);
+        let (rt, provider) = {
+            let ds = self.desktop_state.lock().unwrap();
+            match ds.resolve_ai_provider() {
+                Ok(p) => (Arc::clone(&ds.runtime), p),
+                Err(e) => {
+                    self.notice = Some(format!("AI error: {e}"));
+                    cx.notify();
+                    return;
+                }
             }
-            Err(e) => {
-                self.notice = Some(format!("AI error: {e}"));
-            }
-        }
+        };
+        self.ai_loading = true;
+        self.notice = Some("AI thinking (secrets redacted)...".into());
         cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = AiClient::command_from_prompt(&provider, "Linux/macOS POSIX shell", &prompt)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Ok(res) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.ai_loading = false;
+                    match res {
+                        Ok(comp) => {
+                            this.ai_output = Some(comp.content.trim().to_string());
+                            this.notice = Some(format!("AI ready ({} redactions)", comp.redactions_applied));
+                        }
+                        Err(e) => {
+                            this.notice = Some(format!("AI error: {e}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn explain_terminal_error(&mut self, cx: &mut Context<Self>) {
+        if self.ai_loading {
+            return;
+        }
         let excerpt = self
             .last_snapshot
             .lock()
@@ -193,18 +265,48 @@ impl TerminalView {
             cx.notify();
             return;
         }
-        let res = self.desktop_state.lock().unwrap().ai_explain_error(&excerpt);
+        let (rt, provider) = {
+            let ds = self.desktop_state.lock().unwrap();
+            match ds.resolve_ai_provider() {
+                Ok(p) => (Arc::clone(&ds.runtime), p),
+                Err(e) => {
+                    self.ai_open = true;
+                    self.notice = Some(format!("AI error: {e}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        };
         self.ai_open = true;
-        match res {
-            Ok(comp) => {
-                self.ai_output = Some(comp.content);
-                self.notice = Some(format!("Explained ({} redactions)", comp.redactions_applied));
-            }
-            Err(e) => {
-                self.notice = Some(format!("AI error: {e}"));
-            }
-        }
+        self.ai_loading = true;
+        self.notice = Some("Analyzing terminal output...".into());
         cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = AiClient::explain_error(&provider, &excerpt)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Ok(res) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.ai_loading = false;
+                    match res {
+                        Ok(comp) => {
+                            this.ai_output = Some(comp.content);
+                            this.notice = Some(format!("Explained ({} redactions)", comp.redactions_applied));
+                        }
+                        Err(e) => {
+                            this.notice = Some(format!("AI error: {e}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn accept_ghost(&mut self, cx: &mut Context<Self>) {
@@ -367,16 +469,32 @@ impl Render for TerminalView {
             )
         };
 
-        let status_text = match &*self.pane.status.lock().unwrap() {
-            ConnectionStatus::Connecting => "Connecting...".to_string(),
-            ConnectionStatus::Connected => self
-                .pane
-                .cwd
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(|| format!("{:?}", self.pane.protocol)),
-            ConnectionStatus::Disconnected(reason) => format!("Disconnected: {reason}"),
+        let (conn_status, status_text, is_disconnected) = match &*self.pane.status.lock().unwrap() {
+            ConnectionStatus::Connecting => (
+                "Connecting",
+                self.pane.title.clone(),
+                false,
+            ),
+            ConnectionStatus::Connected => (
+                "Connected",
+                self.pane
+                    .cwd
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| format!("{:?}", self.pane.protocol)),
+                false,
+            ),
+            ConnectionStatus::Disconnected(reason) => (
+                "Disconnected",
+                format!("Disconnected: {reason}"),
+                true,
+            ),
+        };
+        let status_color = match conn_status {
+            "Connected" => cx.theme().success,
+            "Connecting" => cx.theme().warning,
+            _ => cx.theme().danger,
         };
 
         let bg_color = u32_to_hsla(theme.background);
@@ -391,6 +509,8 @@ impl Render for TerminalView {
         let pane_ref = Arc::clone(&self.pane);
         let theme_paint = theme.clone();
         let metrics_cell = Rc::clone(&self.metrics);
+        let font_cache_ref = Rc::clone(&self.font_cache);
+        let grid_cache_ref = Rc::clone(&self.grid_cache);
         let snap_store = Arc::clone(&self.last_snapshot);
         let sel_range = match (self.sel_anchor, self.sel_head) {
             (Some(a), Some(b)) if a != b => {
@@ -404,6 +524,22 @@ impl Render for TerminalView {
         };
         let ghost_for_canvas = self.ghost_hint.clone();
         let term_focus = self.focus_handle.clone();
+        let active_matches = if self.search_open {
+            self.search_matches.clone()
+        } else {
+            Vec::new()
+        };
+        let selected_match_idx = self.selected_match;
+        let last_metrics = self.metrics.get();
+        let (scroll_offset, grid_dims) = self
+            .last_snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| (s.display_offset, (s.cols, s.rows)))
+            .unwrap_or((0, (last_metrics.cols.max(80), last_metrics.rows.max(24))));
+        let pane_id_for_reconnect = self.pane.pane_id;
+        let theme_name_footer = theme.name.clone();
 
         v_flex()
             .id(("term-wrap", self.pane.pane_id.as_u128() as u64))
@@ -434,7 +570,7 @@ impl Render for TerminalView {
                                     .text_color(cx.theme().muted_foreground)
                                     .max_w(px(260.))
                                     .truncate()
-                                    .child(status_text),
+                                    .child(status_text.clone()),
                             ),
                     )
                     .child(
@@ -588,6 +724,7 @@ impl Render for TerminalView {
                                     if !this.search_matches.is_empty() {
                                         this.selected_match = (this.selected_match + this.search_matches.len() - 1)
                                             % this.search_matches.len();
+                                        this.jump_to_selected_match();
                                         cx.notify();
                                     }
                                 })),
@@ -601,6 +738,7 @@ impl Render for TerminalView {
                                     if !this.search_matches.is_empty() {
                                         this.selected_match =
                                             (this.selected_match + 1) % this.search_matches.len();
+                                        this.jump_to_selected_match();
                                         cx.notify();
                                     }
                                 })),
@@ -697,7 +835,11 @@ impl Render for TerminalView {
                             };
                             let encoded = this.pane.engine.lock().unwrap().encode_key(tkey, mods);
                             this.send_to_targets_or_self(&encoded);
-                            this.pane.engine.lock().unwrap().scroll_to_bottom();
+                            {
+                                let mut eng = this.pane.engine.lock().unwrap();
+                                eng.scroll_to_bottom();
+                            }
+                            this.pane.bump_dirty();
                             cx.notify();
                         }
                     }))
@@ -749,27 +891,49 @@ impl Render for TerminalView {
                         };
                         if lines != 0 {
                             this.pane.engine.lock().unwrap().scroll_display(lines);
+                            this.pane.bump_dirty();
                             cx.notify();
                         }
                     }))
                     .child(
                         canvas(
                             move |bounds, window, _cx| {
+                                let fs_bits = font_size.to_bits();
                                 let fs = px(font_size);
-                                let line_h = px(font_size * 1.38);
-                                let base_font = gpui::font(SharedString::from(font_family.clone()));
-                                let probe = window.text_system().shape_line(
-                                    SharedString::from("M"),
-                                    fs,
-                                    &[TextRun {
-                                        len: 1,
-                                        font: base_font.clone(),
-                                        color: u32_to_hsla(theme_paint.foreground),
-                                        ..Default::default()
-                                    }],
-                                    None,
-                                );
-                                let cell_w = probe.width.max(px(6.));
+                                let metrics = {
+                                    let mut fc = font_cache_ref.borrow_mut();
+                                    let needs_rebuild = fc.as_ref().is_none_or(|c| {
+                                        c.font_family != font_family || c.font_size_bits != fs_bits
+                                    });
+                                    if needs_rebuild {
+                                        let line_h = px(font_size * 1.38);
+                                        let base_font = gpui::font(SharedString::from(font_family.clone()));
+                                        let probe = window.text_system().shape_line(
+                                            SharedString::from("M"),
+                                            fs,
+                                            &[TextRun {
+                                                len: 1,
+                                                font: base_font.clone(),
+                                                color: u32_to_hsla(theme_paint.foreground),
+                                                ..Default::default()
+                                            }],
+                                            None,
+                                        );
+                                        let cell_w = probe.width.max(px(6.));
+                                        *fc = Some(CachedFontMetrics {
+                                            font_family: font_family.clone(),
+                                            font_size_bits: fs_bits,
+                                            cell_w,
+                                            line_h,
+                                            base_font,
+                                        });
+                                    }
+                                    fc.clone().unwrap()
+                                };
+                                let cell_w = metrics.cell_w;
+                                let line_h = metrics.line_h;
+                                let base_font = metrics.base_font;
+
                                 let cols = ((f32::from(bounds.size.width) / f32::from(cell_w)).floor() as usize)
                                     .max(20);
                                 let rows = ((f32::from(bounds.size.height) / f32::from(line_h)).floor() as usize)
@@ -790,46 +954,137 @@ impl Render for TerminalView {
                                 if cur_c != cols || cur_r != rows {
                                     pane_ref.resize(cols, rows);
                                 }
-                                let snap = pane_ref.snapshot(&theme_paint);
-                                *snap_store.lock().unwrap() = Some(snap.clone());
+
+                                let epoch = pane_ref.render_epoch();
+                                let snap = {
+                                    let mut gc = grid_cache_ref.borrow_mut();
+                                    let hit = gc.as_ref().filter(|c| {
+                                        c.epoch == epoch
+                                            && c.theme_id == theme_paint.id
+                                            && c.cols == cols
+                                            && c.rows == rows
+                                    });
+                                    if let Some(c) = hit {
+                                        Arc::clone(&c.snapshot)
+                                    } else {
+                                        let fresh = Arc::new(pane_ref.snapshot(&theme_paint));
+                                        *gc = Some(CachedGridState {
+                                            epoch,
+                                            theme_id: theme_paint.id.clone(),
+                                            cols,
+                                            rows,
+                                            snapshot: Arc::clone(&fresh),
+                                        });
+                                        fresh
+                                    }
+                                };
+                                *snap_store.lock().unwrap() = Some(Arc::clone(&snap));
                                 (cell_w, line_h, fs, base_font, snap, theme_paint)
                             },
                             move |bounds, (cell_w, line_h, fs, base_font, snap, theme_p), window, cx| {
                                 // Paint full terminal background
                                 window.paint_quad(fill(bounds, u32_to_hsla(theme_p.background)));
+                                let match_hl = u32_to_hsla(0xf59e0b).opacity(0.35);
+                                let active_match_hl = u32_to_hsla(0x00cc7a).opacity(0.55);
 
                                 for row in &snap.lines {
                                     let y = bounds.origin.y + line_h * row.row_index as f32;
-                                    // 1. Background runs & selection highlights
+                                    let grid_line = row.row_index as i32 - snap.display_offset as i32;
+
+                                    // 1. Coalesced background runs & selection highlights
+                                    let mut run_start_col = 0usize;
+                                    let mut run_cols = 0usize;
+                                    let mut run_color: Option<gpui::Hsla> = None;
+
                                     for (col_idx, cell) in row.cells.iter().enumerate() {
                                         let in_sel = sel_range.is_some_and(|(s, e)| {
                                             (row.row_index, col_idx) >= s && (row.row_index, col_idx) <= e
                                         });
+                                        let mut match_col = None;
+                                        if !active_matches.is_empty() {
+                                            for (m_idx, m) in active_matches.iter().enumerate() {
+                                                if m.line == grid_line
+                                                    && col_idx >= m.start_col
+                                                    && col_idx < m.end_col
+                                                {
+                                                    match_col = Some(if m_idx == selected_match_idx {
+                                                        active_match_hl
+                                                    } else {
+                                                        match_hl
+                                                    });
+                                                    if m_idx == selected_match_idx {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
                                         let bg = if in_sel {
                                             Some(sel_bg)
+                                        } else if let Some(mc) = match_col {
+                                            Some(mc)
                                         } else if cell.bg != theme_p.background {
                                             Some(u32_to_hsla(cell.bg))
                                         } else {
                                             None
                                         };
-                                        if let Some(bg_col) = bg {
-                                            let x = bounds.origin.x + cell_w * col_idx as f32;
-                                            let w = if (cell.flags & CellStyleFlags::WIDE_CHAR.bits()) != 0 {
-                                                cell_w * 2.0
-                                            } else {
-                                                cell_w
-                                            };
-                                            window.paint_quad(fill(
-                                                Bounds::new(point(x, y), size(w, line_h)),
-                                                bg_col,
-                                            ));
+                                        let span = if (cell.flags & CellStyleFlags::WIDE_CHAR.bits()) != 0 {
+                                            2
+                                        } else {
+                                            1
+                                        };
+
+                                        match (run_color, bg) {
+                                            (Some(rc), Some(bc)) if rc == bc => {
+                                                run_cols += span;
+                                            }
+                                            _ => {
+                                                if let Some(rc) = run_color {
+                                                    let x = bounds.origin.x + cell_w * run_start_col as f32;
+                                                    window.paint_quad(fill(
+                                                        Bounds::new(point(x, y), size(cell_w * run_cols as f32, line_h)),
+                                                        rc,
+                                                    ));
+                                                }
+                                                run_color = bg;
+                                                run_start_col = col_idx;
+                                                run_cols = span;
+                                            }
                                         }
                                     }
+                                    if let Some(rc) = run_color {
+                                        let x = bounds.origin.x + cell_w * run_start_col as f32;
+                                        window.paint_quad(fill(
+                                            Bounds::new(point(x, y), size(cell_w * run_cols as f32, line_h)),
+                                            rc,
+                                        ));
+                                    }
 
-                                    // 2. Foreground shaped line runs
-                                    let mut line_str = String::with_capacity(row.cells.len());
-                                    let mut runs: Vec<TextRun> = Vec::new();
-                                    for cell in &row.cells {
+                                    // 2. Trim trailing plain spaces before text shaping
+                                    let visible_len = row
+                                        .cells
+                                        .iter()
+                                        .rposition(|c| {
+                                            let flags = CellStyleFlags::from_bits_truncate(c.flags);
+                                            (c.ch != ' ' && c.ch != '\0')
+                                                || c.hyperlink.is_some()
+                                                || flags.contains(CellStyleFlags::UNDERLINE)
+                                                || flags.contains(CellStyleFlags::STRIKETHROUGH)
+                                        })
+                                        .map(|i| i + 1)
+                                        .unwrap_or(0);
+                                    if visible_len == 0 {
+                                        continue;
+                                    }
+
+                                    // 3. Coalesced foreground runs using Copy style key
+                                    let mut line_str = String::with_capacity(visible_len);
+                                    let mut runs: Vec<TextRun> = Vec::with_capacity(8);
+                                    let mut prev_key: Option<RunStyleKey> = None;
+                                    let bold_font = base_font.clone().bold();
+                                    let italic_font = base_font.clone().italic();
+                                    let bold_italic_font = base_font.clone().bold().italic();
+
+                                    for cell in &row.cells[..visible_len] {
                                         if (cell.flags & CellStyleFlags::WIDE_SPACER.bits()) != 0 {
                                             continue;
                                         }
@@ -839,43 +1094,42 @@ impl Render for TerminalView {
                                         line_str.push_str(ch_str);
 
                                         let flags = CellStyleFlags::from_bits_truncate(cell.flags);
-                                        let mut font = base_font.clone();
-                                        if flags.contains(CellStyleFlags::BOLD) {
-                                            font = font.bold();
-                                        }
-                                        if flags.contains(CellStyleFlags::ITALIC) {
-                                            font = font.italic();
-                                        }
-                                        let mut color = u32_to_hsla(cell.fg);
-                                        if flags.contains(CellStyleFlags::DIM) {
-                                            color = color.opacity(0.6);
-                                        }
-                                        let underline = if flags.contains(CellStyleFlags::UNDERLINE)
-                                            || cell.hyperlink.is_some()
-                                        {
-                                            Some(UnderlineStyle {
-                                                color: Some(color),
-                                                thickness: px(1.),
-                                                wavy: false,
-                                            })
-                                        } else {
-                                            None
+                                        let key = RunStyleKey {
+                                            fg: cell.fg,
+                                            bold: flags.contains(CellStyleFlags::BOLD),
+                                            italic: flags.contains(CellStyleFlags::ITALIC),
+                                            dim: flags.contains(CellStyleFlags::DIM),
+                                            underline: flags.contains(CellStyleFlags::UNDERLINE)
+                                                || cell.hyperlink.is_some(),
+                                            strikethrough: flags.contains(CellStyleFlags::STRIKETHROUGH),
                                         };
-                                        let strikethrough = flags
-                                            .contains(CellStyleFlags::STRIKETHROUGH)
-                                            .then_some(StrikethroughStyle {
-                                                color: Some(color),
-                                                thickness: px(1.),
-                                            });
 
-                                        if let Some(last) = runs.last_mut()
-                                            && last.font == font
-                                            && last.color == color
-                                            && last.underline == underline
-                                            && last.strikethrough == strikethrough
+                                        if prev_key == Some(key)
+                                            && let Some(last) = runs.last_mut()
                                         {
                                             last.len += ch_str.len();
                                         } else {
+                                            prev_key = Some(key);
+                                            let font = match (key.bold, key.italic) {
+                                                (true, true) => bold_italic_font.clone(),
+                                                (true, false) => bold_font.clone(),
+                                                (false, true) => italic_font.clone(),
+                                                (false, false) => base_font.clone(),
+                                            };
+                                            let mut color = u32_to_hsla(key.fg);
+                                            if key.dim {
+                                                color = color.opacity(0.6);
+                                            }
+                                            let underline = key.underline.then_some(UnderlineStyle {
+                                                color: Some(color),
+                                                thickness: px(1.),
+                                                wavy: false,
+                                            });
+                                            let strikethrough =
+                                                key.strikethrough.then_some(StrikethroughStyle {
+                                                    color: Some(color),
+                                                    thickness: px(1.),
+                                                });
                                             runs.push(TextRun {
                                                 len: ch_str.len(),
                                                 font,
@@ -904,7 +1158,7 @@ impl Render for TerminalView {
                                     }
                                 }
 
-                                // 3. Paint cursor
+                                // 4. Paint cursor
                                 if snap.cursor_shape != CursorStyleKind::Hidden
                                     && snap.cursor_row < snap.rows
                                     && snap.cursor_col < snap.cols
@@ -927,7 +1181,7 @@ impl Render for TerminalView {
                                     };
                                     window.paint_quad(fill(rect, cursor_color.opacity(0.65)));
 
-                                    // 4. Inline offline ghost-text completion after cursor
+                                    // 5. Inline offline ghost-text completion after cursor
                                     if let Some(hint) = ghost_for_canvas.as_deref() {
                                         let ghost_run = vec![TextRun {
                                             len: hint.len(),
@@ -956,6 +1210,96 @@ impl Render for TerminalView {
                             },
                         )
                         .size_full(),
+                    ),
+            )
+            // Termius-style bottom session status & controls footer
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_0p5()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .bg(cx.theme().tab_bar)
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().text_xs().font_semibold().text_color(status_color).child(format!("● {conn_status}")))
+                            .when(is_disconnected, |el| {
+                                el.child(
+                                    Button::new(("term-reconn", pane_id_for_reconnect.as_u128() as u64))
+                                        .primary()
+                                        .compact()
+                                        .label("Reconnect")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let res = this
+                                                .desktop_state
+                                                .lock()
+                                                .unwrap()
+                                                .reconnect_pane(pane_id_for_reconnect);
+                                            if let Err(e) = res {
+                                                this.notice = Some(format!("Reconnect failed: {e}"));
+                                            } else if let Some(p) = this
+                                                .desktop_state
+                                                .lock()
+                                                .unwrap()
+                                                .panes
+                                                .get(&pane_id_for_reconnect)
+                                                .cloned()
+                                            {
+                                                this.pane = p;
+                                                this.grid_cache.borrow_mut().take();
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .max_w(px(260.))
+                                    .truncate()
+                                    .child(status_text.clone()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .when(scroll_offset > 0, |el| {
+                                el.child(
+                                    Button::new(("term-scroll-bot", pane_id_for_reconnect.as_u128() as u64))
+                                        .warning()
+                                        .compact()
+                                        .label(format!("↓ Bottom ({scroll_offset}↑)"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pane.engine.lock().unwrap().scroll_to_bottom();
+                                            this.pane.bump_dirty();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{}×{} · {} · {:.0}pt", grid_dims.0, grid_dims.1, theme_name_footer, font_size)),
+                            )
+                            .child(
+                                Button::new(("term-clear", pane_id_for_reconnect.as_u128() as u64))
+                                    .ghost()
+                                    .compact()
+                                    .label("Clear")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pane.engine.lock().unwrap().clear_scrollback();
+                                        this.pane.bump_dirty();
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
     }
