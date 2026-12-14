@@ -10,13 +10,15 @@ use gpui_component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use uuid::Uuid;
 
-use crate::state::{DesktopState, RefreshCallback, VaultSection};
+use crate::state::{DesktopState, RefreshCallback, TabKind, VaultSection};
 use crate::theme_bridge::apply_nodus_theme;
 
 #[derive(Clone)]
 pub enum PaletteAction {
+    QuickConnect(String, bool),
     ConnectHost(Uuid),
     OpenSftp(Uuid),
+    RunSnippet(String),
     OpenLocalShell,
     SwitchTab(Uuid),
     ApplyTheme(String),
@@ -81,9 +83,27 @@ impl CommandPaletteView {
     }
 
     fn collect_items(&self, query: &str) -> Vec<PaletteItem> {
-        let q = query.trim().to_lowercase();
+        let trimmed = query.trim();
+        let q = trimmed.to_lowercase();
         let mut items = Vec::new();
         let st = self.state.lock().unwrap();
+
+        if let Some((user, host, port, proto)) = DesktopState::parse_quick_connect(trimmed) {
+            let disp = match &user {
+                Some(u) => format!("{u}@{host}:{port}"),
+                None => format!("{host}:{port}"),
+            };
+            items.push(PaletteItem {
+                title: format!("Quick Connect: {disp} ({proto:?})"),
+                subtitle: "Open direct session without saving to vault".into(),
+                action: PaletteAction::QuickConnect(trimmed.to_string(), false),
+            });
+            items.push(PaletteItem {
+                title: format!("Save & Connect: {disp} ({proto:?})"),
+                subtitle: "Save host to Vault and open terminal".into(),
+                action: PaletteAction::QuickConnect(trimmed.to_string(), true),
+            });
+        }
 
         items.push(PaletteItem {
             title: "Open Local Shell".into(),
@@ -134,7 +154,7 @@ impl CommandPaletteView {
             });
         }
 
-        if let Some((_vid, hosts, _groups, _keys, _idents, _tunnels, _snips, _pkgs, _khs, _bms, _logs)) =
+        if let Some((_vid, hosts, _groups, _keys, _idents, _tunnels, snippets, _pkgs, _khs, _bms, _logs)) =
             st.list_vault_snapshot()
         {
             for h in hosts {
@@ -147,6 +167,13 @@ impl CommandPaletteView {
                     title: format!("SFTP: {}", h.label),
                     subtitle: format!("Dual-pane file browser · {}", h.address),
                     action: PaletteAction::OpenSftp(h.id),
+                });
+            }
+            for s in snippets {
+                items.push(PaletteItem {
+                    title: format!("Run Snippet: {}", s.name),
+                    subtitle: s.description.clone(),
+                    action: PaletteAction::RunSnippet(s.script),
                 });
             }
         }
@@ -187,6 +214,11 @@ impl CommandPaletteView {
             let mut st = self.state.lock().unwrap();
             st.command_palette_open = false;
             match action {
+                PaletteAction::QuickConnect(raw, save) => {
+                    if let Err(e) = st.open_quick_connect(&raw, save) {
+                        st.last_error = Some(e.to_string());
+                    }
+                }
                 PaletteAction::ConnectHost(hid) => {
                     if let Err(e) = st.open_workspace_for_host(Some(hid)) {
                         st.last_error = Some(e.to_string());
@@ -195,6 +227,25 @@ impl CommandPaletteView {
                 PaletteAction::OpenSftp(hid) => {
                     if let Err(e) = st.open_sftp_for_host(hid) {
                         st.last_error = Some(e.to_string());
+                    }
+                }
+                PaletteAction::RunSnippet(script) => {
+                    let active_ws = st
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == st.active_tab_id)
+                        .and_then(|t| match t.kind {
+                            TabKind::Workspace { workspace_id } => Some(workspace_id),
+                            _ => None,
+                        });
+                    if let Some(ws_id) = active_ws
+                        && let Some(focused) = st.workspaces.get(&ws_id).map(|w| w.focused_pane)
+                    {
+                        let cmd = format!("{}\r", script.trim_end());
+                        st.record_broadcast_or_single(ws_id, focused, cmd.as_bytes());
+                        st.last_notice = Some("Executed snippet into active workspace".into());
+                    } else {
+                        st.last_error = Some("Open a terminal tab first to run a snippet".into());
                     }
                 }
                 PaletteAction::OpenLocalShell => {

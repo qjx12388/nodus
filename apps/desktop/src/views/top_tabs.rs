@@ -8,7 +8,7 @@ use gpui_kit_assets::IconName;
 use nodus_terminal::ProgramStatus;
 use std::sync::{Arc, Mutex};
 
-use crate::state::{DesktopState, DesktopTab, TabKind};
+use crate::state::{ConnectionStatus, DesktopState, TabKind, VaultSection};
 use crate::theme_bridge::u32_to_hsla;
 
 pub fn render_top_tabs_bar(
@@ -17,32 +17,44 @@ pub fn render_top_tabs_bar(
     cx: &mut App,
 ) -> AnyElement {
     let _ = window;
-    let (tabs, active_id, pane_statuses): (Vec<DesktopTab>, uuid::Uuid, _) = {
+    let (tabs, active_id, pane_info, sync_label, is_synced) = {
         let st = ds_arc.lock().unwrap();
-        let statuses: std::collections::HashMap<uuid::Uuid, ProgramStatus> = st
+        let statuses: std::collections::HashMap<uuid::Uuid, (ProgramStatus, bool)> = st
             .workspaces
             .iter()
             .map(|(ws_id, ws)| {
-                let status = st
-                    .panes
-                    .get(&ws.focused_pane)
+                let pane = st.panes.get(&ws.focused_pane);
+                let status = pane
                     .map(|p| p.status_badge.lock().unwrap().clone())
                     .unwrap_or(ProgramStatus::Idle);
-                (*ws_id, status)
+                let connected = pane.is_some_and(|p| {
+                    matches!(*p.status.lock().unwrap(), ConnectionStatus::Connected)
+                });
+                (*ws_id, (status, connected))
             })
             .collect();
-        (st.tabs.clone(), st.active_tab_id, statuses)
+        let (label, synced) = if let Some(sc) = &st.sync_client
+            && let Some(sess) = sc.current_session()
+        {
+            (sess.email, true)
+        } else if !st.prefs.sync_email.trim().is_empty() {
+            (format!("{} (offline)", st.prefs.sync_email), false)
+        } else {
+            ("Local Vault".into(), false)
+        };
+        (st.tabs.clone(), st.active_tab_id, statuses, label, synced)
     };
 
     let ds_local = Arc::clone(ds_arc);
     let ds_pal = Arc::clone(ds_arc);
+    let ds_sync = Arc::clone(ds_arc);
     let ds_lock = Arc::clone(ds_arc);
 
     h_flex()
         .w_full()
-        .h(px(40.))
+        .h(px(42.))
         .px_3()
-        .gap_1()
+        .gap_2()
         .items_center()
         .justify_between()
         .bg(cx.theme().tab_bar)
@@ -51,20 +63,22 @@ pub fn render_top_tabs_bar(
         .child(
             h_flex()
                 .flex_1()
-                .gap_1()
+                .gap_1p5()
                 .overflow_x_hidden()
                 .items_center()
                 .children(tabs.into_iter().map(|tab| {
                     let selected = tab.id == active_id;
+                    let is_vaults = matches!(tab.kind, TabKind::Vaults);
                     let tid = tab.id;
                     let ds_sel = Arc::clone(ds_arc);
                     let ds_cls = Arc::clone(ds_arc);
 
-                    let live_status = match &tab.kind {
-                        TabKind::Workspace { workspace_id } => {
-                            pane_statuses.get(workspace_id).cloned().unwrap_or(ProgramStatus::Idle)
-                        }
-                        _ => tab.program_status.clone(),
+                    let (live_status, connected) = match &tab.kind {
+                        TabKind::Workspace { workspace_id } => pane_info
+                            .get(workspace_id)
+                            .cloned()
+                            .unwrap_or((ProgramStatus::Idle, false)),
+                        _ => (tab.program_status.clone(), false),
                     };
 
                     let icon = match tab.kind {
@@ -82,6 +96,7 @@ pub fn render_top_tabs_bar(
                         ProgramStatus::Done { .. } | ProgramStatus::Failed { .. } => {
                             Some((cx.theme().danger, "✕"))
                         }
+                        ProgramStatus::Idle if connected => Some((cx.theme().primary, "•")),
                         ProgramStatus::Idle => None,
                     };
 
@@ -96,7 +111,11 @@ pub fn render_top_tabs_bar(
                         .when(selected, |el| {
                             el.bg(cx.theme().tab_active)
                                 .border_1()
-                                .border_color(tab.group_accent.map(u32_to_hsla).unwrap_or(cx.theme().border))
+                                .border_color(if is_vaults {
+                                    cx.theme().primary
+                                } else {
+                                    tab.group_accent.map(u32_to_hsla).unwrap_or(cx.theme().border)
+                                })
                                 .text_color(cx.theme().tab_active_foreground)
                         })
                         .when(!selected, |el| {
@@ -107,11 +126,14 @@ pub fn render_top_tabs_bar(
                         .on_click(move |_, _, _| {
                             ds_sel.lock().unwrap().select_tab(tid);
                         })
+                        .when(is_vaults && selected, |el| {
+                            el.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(cx.theme().primary))
+                        })
                         .child(icon)
                         .child(
                             div()
                                 .text_xs()
-                                .font_medium()
+                                .font_semibold()
                                 .max_w(px(170.))
                                 .truncate()
                                 .child(tab.title),
@@ -137,7 +159,7 @@ pub fn render_top_tabs_bar(
         )
         .child(
             h_flex()
-                .gap_1()
+                .gap_1p5()
                 .items_center()
                 .child(
                     Button::new("new-local-tab")
@@ -154,13 +176,29 @@ pub fn render_top_tabs_bar(
                 )
                 .child(
                     Button::new("open-cmd-palette")
-                        .ghost()
+                        .secondary()
                         .compact()
                         .icon(IconName::Search)
-                        .label("⌘K")
+                        .label("Quick Connect / ⌘K")
                         .on_click(move |_, _, _| {
                             let mut s = ds_pal.lock().unwrap();
                             s.command_palette_open = !s.command_palette_open;
+                            s.bump_ui_epoch();
+                        }),
+                )
+                .child(
+                    Button::new("sync-pill-btn")
+                        .ghost()
+                        .compact()
+                        .icon(if is_synced { IconName::Cloud } else { IconName::Shield })
+                        .label(sync_label)
+                        .tooltip("Open Team Sync & Account")
+                        .on_click(move |_, _, _| {
+                            let mut s = ds_sync.lock().unwrap();
+                            let vtid = s.vaults_tab_id();
+                            s.select_tab(vtid);
+                            s.vault_section = VaultSection::TeamAudit;
+                            s.bump_ui_epoch();
                         }),
                 )
                 .child(

@@ -24,14 +24,37 @@ pub fn shift_rgb(c: u32, delta: i16) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
+/// Relative luminance (`0.0..=1.0`) for WCAG foreground ink contrast selection.
+fn relative_luminance(c: u32) -> f32 {
+    let ch = |shift: u32| -> f32 {
+        let s = ((c >> shift) & 0xff) as f32 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+}
+
 /// Apply any `nodus_core::TerminalTheme` to the entire GPUI Component theme system.
 pub fn apply_nodus_theme(term_theme: &TerminalTheme, cx: &mut App) {
     let delta: i16 = if term_theme.is_dark { 10 } else { -8 };
     let surface = shift_rgb(term_theme.background, delta);
     let surface_2 = shift_rgb(term_theme.background, delta * 2);
-    let border = shift_rgb(term_theme.background, delta * 3);
-    let primary = term_theme.accent_border_color.unwrap_or(term_theme.ansi_16[4]);
-    let primary_fg = 0xffffff;
+    let border = shift_rgb(term_theme.background, if term_theme.is_dark { 28 } else { -24 });
+    let primary = if term_theme.id == "termius-dark" {
+        0x00cc7a
+    } else if term_theme.id == "termius-light" {
+        0x00995c
+    } else {
+        term_theme.accent_border_color.unwrap_or(term_theme.ansi_16[4])
+    };
+    let primary_fg = if relative_luminance(primary) > 0.42 {
+        0x0b1219
+    } else {
+        0xffffff
+    };
     let mode = if term_theme.is_dark {
         ThemeMode::Dark
     } else {

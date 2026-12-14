@@ -25,6 +25,21 @@ use uuid::Uuid;
 
 use crate::state::{DesktopState, RefreshCallback, SnippetExecutionOutcome, VaultSection};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostSortMode {
+    LabelAsc,
+    Protocol,
+    Address,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostDrawerMode {
+    Hidden,
+    Inspector,
+    Create,
+    Edit(Uuid),
+}
+
 pub struct VaultView {
     pub desktop_state: Arc<Mutex<DesktopState>>,
     pub on_refresh: RefreshCallback,
@@ -33,12 +48,25 @@ pub struct VaultView {
     pub host_search_input: Entity<InputState>,
     pub selected_group_filter: Option<Uuid>,
     pub selected_host_id: Option<Uuid>,
+    pub host_grid_mode: bool,
+    pub host_sort_mode: HostSortMode,
+    pub host_drawer_mode: HostDrawerMode,
+    pub show_group_form: bool,
     pub new_host_label: Entity<InputState>,
     pub new_host_addr: Entity<InputState>,
     pub new_host_port: Entity<InputState>,
     pub new_host_user: Entity<InputState>,
     pub new_host_tags: Entity<InputState>,
+    pub new_host_keepalive: Entity<InputState>,
+    pub new_host_notes: Entity<TextareaState>,
     pub new_host_protocol: ProtocolKind,
+    pub new_host_group_id: Option<Uuid>,
+    pub new_host_identity_id: Option<Uuid>,
+    pub new_host_jump_host_id: Option<Uuid>,
+    pub new_host_theme_id: Option<String>,
+    pub new_host_startup_snippet_id: Option<Uuid>,
+    pub new_host_compression: bool,
+    pub new_host_agent_fwd: bool,
     pub new_group_name: Entity<InputState>,
     pub new_group_default_port: Entity<InputState>,
 
@@ -141,6 +169,12 @@ impl VaultView {
         });
         let new_host_user = cx.new(|cx| InputState::new(window, cx).placeholder("Username (optional)"));
         let new_host_tags = cx.new(|cx| InputState::new(window, cx).placeholder("Tags comma-separated"));
+        let new_host_keepalive = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("Keepalive (s)");
+            i.set_value("30", window, cx);
+            i
+        });
+        let new_host_notes = cx.new(|cx| TextareaState::new(window, cx).placeholder("Runbook / host notes..."));
         let new_group_name = cx.new(|cx| InputState::new(window, cx).placeholder("New Group Name"));
         let new_group_default_port = cx.new(|cx| InputState::new(window, cx).placeholder("Default SSH Port (optional)"));
 
@@ -227,12 +261,25 @@ impl VaultView {
             host_search_input,
             selected_group_filter: None,
             selected_host_id: None,
+            host_grid_mode: true,
+            host_sort_mode: HostSortMode::LabelAsc,
+            host_drawer_mode: HostDrawerMode::Hidden,
+            show_group_form: false,
             new_host_label,
             new_host_addr,
             new_host_port,
             new_host_user,
             new_host_tags,
+            new_host_keepalive,
+            new_host_notes,
             new_host_protocol: ProtocolKind::Ssh,
+            new_host_group_id: None,
+            new_host_identity_id: None,
+            new_host_jump_host_id: None,
+            new_host_theme_id: None,
+            new_host_startup_snippet_id: None,
+            new_host_compression: false,
+            new_host_agent_fwd: false,
             new_group_name,
             new_group_default_port,
             new_key_label,
@@ -292,35 +339,39 @@ impl VaultView {
         }
     }
 
-    /// Advance asciicast replay when `cast_playing` is active.
-    pub fn tick_replay(&mut self, theme: &nodus_core::TerminalTheme) {
+    /// Advance asciicast replay when `cast_playing` is active; returns `true` if UI should repaint.
+    pub fn tick_replay(&mut self, theme: &nodus_core::TerminalTheme) -> bool {
         if !self.cast_playing {
-            return;
+            return false;
         }
         let Some(rec) = &self.cast_recording else {
             self.cast_playing = false;
-            return;
+            return true;
         };
         let steps = (self.cast_speed.max(1.0) as usize).min(8);
         let mut eng = self.cast_engine.lock().unwrap();
+        let mut advanced = false;
         for _ in 0..steps {
             if let Some(frame) = rec.frames.get(self.cast_frame_cursor) {
                 if frame.event_type == "o" {
                     let _ = eng.feed_bytes(frame.data.as_bytes());
                 }
                 self.cast_frame_cursor += 1;
+                advanced = true;
             } else {
                 self.cast_playing = false;
+                advanced = true;
                 break;
             }
         }
         let _ = theme;
+        advanced
     }
 }
 
 impl Render for VaultView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (section, vaults, active_vid) = {
+        let (section, vaults, active_vid, counts, sync_email, is_authed) = {
             let st = self.desktop_state.lock().unwrap();
             let vaults = st
                 .store
@@ -329,19 +380,36 @@ impl Render for VaultView {
                 .as_ref()
                 .and_then(|s| s.list_vaults().ok())
                 .unwrap_or_default();
-            (st.vault_section.clone(), vaults, st.active_vault_id)
+            let (sync_email, is_authed) = if let Some(sc) = &st.sync_client
+                && let Some(sess) = sc.current_session()
+            {
+                (sess.email, true)
+            } else if !st.prefs.sync_email.trim().is_empty() {
+                (st.prefs.sync_email.clone(), false)
+            } else {
+                ("Not signed in".into(), false)
+            };
+            (
+                st.vault_section.clone(),
+                vaults,
+                st.active_vault_id,
+                st.list_vault_counts(),
+                sync_email,
+                is_authed,
+            )
         };
 
-        let nav_items = [
-            (VaultSection::Hosts, "Hosts & Groups", IconName::Server),
-            (VaultSection::Keychain, "Keychain", IconName::KeyRound),
-            (VaultSection::PortForwarding, "Port Forwarding", IconName::Network),
-            (VaultSection::Snippets, "Snippets", IconName::Code),
-            (VaultSection::KnownHosts, "Known Hosts", IconName::ShieldCheck),
-            (VaultSection::Logs, "Logs & Replay", IconName::Bookmark),
-            (VaultSection::Cloud, "Cloud Sync", IconName::Cloud),
-            (VaultSection::TeamAudit, "Team & Audit", IconName::Users),
-            (VaultSection::Settings, "Settings", IconName::Settings),
+        let (cnt_hosts, cnt_keys, cnt_tunnels, cnt_snips, cnt_kh, cnt_logs) = counts;
+        let nav_items: [(VaultSection, &str, IconName, Option<usize>); 9] = [
+            (VaultSection::Hosts, "Hosts & Groups", IconName::Server, Some(cnt_hosts)),
+            (VaultSection::Keychain, "Keychain", IconName::KeyRound, Some(cnt_keys)),
+            (VaultSection::PortForwarding, "Port Forwarding", IconName::Network, Some(cnt_tunnels)),
+            (VaultSection::Snippets, "Snippets", IconName::Code, Some(cnt_snips)),
+            (VaultSection::KnownHosts, "Known Hosts", IconName::ShieldCheck, Some(cnt_kh)),
+            (VaultSection::Logs, "Logs & Replay", IconName::Bookmark, Some(cnt_logs)),
+            (VaultSection::Cloud, "Cloud Sync", IconName::Cloud, None),
+            (VaultSection::TeamAudit, "Team & Audit", IconName::Users, None),
+            (VaultSection::Settings, "Settings", IconName::Settings, None),
         ];
 
         let main_panel = match section {
@@ -403,6 +471,7 @@ impl Render for VaultView {
                     )
                     .child(
                         v_flex()
+                            .flex_1()
                             .gap_1()
                             .child(
                                 div()
@@ -411,14 +480,18 @@ impl Render for VaultView {
                                     .text_color(cx.theme().muted_foreground)
                                     .child("NAVIGATION"),
                             )
-                            .children(nav_items.into_iter().enumerate().map(|(idx, (sec, label, icon))| {
+                            .children(nav_items.into_iter().enumerate().map(|(idx, (sec, label, icon, badge))| {
                                 let active = sec == section;
                                 let target_sec = sec.clone();
+                                let full_label = match badge {
+                                    Some(n) if n > 0 => format!("{label} ({n})"),
+                                    _ => label.to_string(),
+                                };
                                 Button::new(("vault-nav", idx))
                                     .w_full()
                                     .justify_start()
                                     .icon(icon)
-                                    .label(label)
+                                    .label(full_label)
                                     .when(active, |b| b.secondary())
                                     .when(!active, |b| b.ghost())
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -426,6 +499,63 @@ impl Render for VaultView {
                                         cx.notify();
                                     }))
                             })),
+                    )
+                    // Termius-style Account & Sync status card at bottom of sidebar
+                    .child(
+                        v_flex()
+                            .p_2p5()
+                            .gap_1p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().background)
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(div().text_xs().font_bold().child("E2EE SYNC"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if is_authed {
+                                                cx.theme().primary
+                                            } else {
+                                                cx.theme().muted_foreground
+                                            })
+                                            .child(if is_authed { "Connected" } else { "Offline" }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(sync_email),
+                            )
+                            .child(if is_authed {
+                                Button::new("sidebar-sync-now")
+                                    .primary()
+                                    .compact()
+                                    .w_full()
+                                    .label("Sync Vault Now")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let res = this.desktop_state.lock().unwrap().sync_now();
+                                        if let Err(e) = res {
+                                            this.desktop_state.lock().unwrap().last_error = Some(e.to_string());
+                                        }
+                                        (this.on_refresh)(window, cx);
+                                    }))
+                            } else {
+                                Button::new("sidebar-open-sync")
+                                    .secondary()
+                                    .compact()
+                                    .w_full()
+                                    .label("Sign In / Teams")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.desktop_state.lock().unwrap().vault_section = VaultSection::TeamAudit;
+                                        cx.notify();
+                                    }))
+                            }),
                     ),
             )
             // Main Content
