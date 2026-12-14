@@ -80,6 +80,20 @@ mod desktop_pty {
             let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
             let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<Option<u32>>();
 
+            let cmd_tx_exit = cmd_tx.clone();
+            std::thread::spawn(move || {
+                let code = child.wait().ok().map(|s| s.exit_code());
+                let _ = exit_tx.send(code);
+                #[cfg(windows)]
+                {
+                    // ConPTY reader.read() blocks until ClosePseudoConsole (master drop).
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let _ = cmd_tx_exit.send(PtyCmd::Close);
+                }
+                #[cfg(not(windows))]
+                let _ = cmd_tx_exit;
+            });
+
             std::thread::spawn(move || {
                 let mut buf = [0u8; 8192];
                 loop {
@@ -92,8 +106,6 @@ mod desktop_pty {
                         }
                     }
                 }
-                let code = child.wait().ok().map(|s| s.exit_code());
-                let _ = exit_tx.send(code);
             });
 
             let master: Box<dyn MasterPty + Send> = pair.master;

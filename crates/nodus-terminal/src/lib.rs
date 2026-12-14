@@ -102,23 +102,50 @@ mod tests {
     #[tokio::test]
     async fn local_pty_spawns_and_outputs() {
         #[cfg(windows)]
-        let cmd: (&str, &[&str]) = ("cmd.exe", &["/C", "echo NODUS_PTY_OK"]);
+        let cmd: (&str, &[&str]) = ("cmd.exe", &["/Q", "/K"]);
         #[cfg(not(windows))]
         let cmd: (&str, &[&str]) = ("/bin/sh", &["-c", "echo NODUS_PTY_OK"]);
 
         let mut pty =
             LocalPtySession::spawn(Some(cmd), None, 80, 24, &Default::default()).unwrap();
+        #[cfg(windows)]
+        pty.send_input(b"set X=NODUS_PTY&& echo %X%_OK\r\nexit\r\n".to_vec());
+
+        let theme = find_theme("nodus-dark").unwrap();
+        let mut engine = TerminalEngine::new(80, 24, 500);
         let mut collected = Vec::new();
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let mut found = false;
+
+        let wait_res = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             while let Some(chunk) = pty.rx_output.recv().await {
                 collected.extend_from_slice(&chunk);
-                if String::from_utf8_lossy(&collected).contains("NODUS_PTY_OK") {
+                let outcome = engine.feed_bytes(&chunk);
+                for reply in outcome.pty_replies {
+                    pty.send_input(reply);
+                }
+                let snap = engine.snapshot(&theme);
+                let rendered: String = snap
+                    .lines
+                    .iter()
+                    .map(|row| row.cells.iter().map(|c| c.ch).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if String::from_utf8_lossy(&collected).contains("NODUS_PTY_OK")
+                    || rendered.contains("NODUS_PTY_OK")
+                {
+                    found = true;
                     break;
                 }
             }
         })
-        .await
-        .expect("timed out waiting for PTY output");
-        assert!(String::from_utf8_lossy(&collected).contains("NODUS_PTY_OK"));
+        .await;
+
+        pty.close();
+        assert!(
+            found,
+            "missing NODUS_PTY_OK (timed_out={}): raw={}",
+            wait_res.is_err(),
+            String::from_utf8_lossy(&collected).escape_debug()
+        );
     }
 }
