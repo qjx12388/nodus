@@ -80,6 +80,8 @@ fun LockScreen(vm: NodusViewModel, onRequestBiometric: () -> Unit) {
 fun HostsScreen(vm: NodusViewModel, onOpenTerminal: () -> Unit, onOpenSftp: () -> Unit) {
     var search by remember { mutableStateOf("") }
     var showAdd by remember { mutableStateOf(false) }
+    var showQuick by remember { mutableStateOf(false) }
+    var quickTarget by remember { mutableStateOf("") }
     var newLabel by remember { mutableStateOf("") }
     var newAddr by remember { mutableStateOf("") }
     var newPort by remember { mutableStateOf("22") }
@@ -94,7 +96,9 @@ fun HostsScreen(vm: NodusViewModel, onOpenTerminal: () -> Unit, onOpenSftp: () -
                 singleLine = true,
                 modifier = Modifier.weight(1f)
             )
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(6.dp))
+            OutlinedButton(onClick = { showQuick = true }) { Text("⚡ Quick") }
+            Spacer(Modifier.width(6.dp))
             Button(onClick = { showAdd = true }) { Text("+ Host") }
         }
         Spacer(Modifier.height(8.dp))
@@ -139,6 +143,24 @@ fun HostsScreen(vm: NodusViewModel, onOpenTerminal: () -> Unit, onOpenSftp: () -
             dismissButton = { TextButton(onClick = { showAdd = false }) { Text("Cancel") } }
         )
     }
+
+    if (showQuick) {
+        AlertDialog(
+            onDismissRequest = { showQuick = false },
+            title = { Text("Quick Connect SSH") },
+            text = {
+                OutlinedTextField(quickTarget, { quickTarget = it }, label = { Text("user@host:port") }, singleLine = true)
+            },
+            confirmButton = {
+                Button(onClick = {
+                    vm.quickConnect(quickTarget)
+                    showQuick = false
+                    onOpenTerminal()
+                }) { Text("Connect") }
+            },
+            dismissButton = { TextButton(onClick = { showQuick = false }) { Text("Cancel") } }
+        )
+    }
 }
 
 @Composable
@@ -147,6 +169,7 @@ fun TerminalScreen(vm: NodusViewModel) {
     var ctrl by remember { mutableStateOf(false) }
     var alt by remember { mutableStateOf(false) }
     var showAi by remember { mutableStateOf(false) }
+    var showSnips by remember { mutableStateOf(false) }
     var aiPrompt by remember { mutableStateOf("") }
     val suggestions = remember(input) { vm.suggestOffline(input) }
 
@@ -158,8 +181,9 @@ fun TerminalScreen(vm: NodusViewModel) {
         ) {
             Text(vm.activeHostTitle, fontWeight = FontWeight.SemiBold)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedButton(onClick = { vm.startLocalEmulator() }) { Text("Emulator") }
-                OutlinedButton(onClick = { vm.openUsbOtgSerial() }) { Text("USB OTG") }
+                OutlinedButton(onClick = { vm.startLocalEmulator() }) { Text("Emu") }
+                OutlinedButton(onClick = { vm.openUsbOtgSerial() }) { Text("USB") }
+                OutlinedButton(onClick = { showSnips = !showSnips }) { Text("Snips") }
                 OutlinedButton(onClick = { showAi = !showAi }) { Text("AI") }
             }
         }
@@ -185,6 +209,13 @@ fun TerminalScreen(vm: NodusViewModel) {
                 Text(line, color = fg, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
             }
         }
+        if (showSnips && vm.snippets.isNotEmpty()) {
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 4.dp)) {
+                vm.snippets.forEach { s ->
+                    AssistChip(onClick = { vm.runSnippet(s.script) }, label = { Text("▶ ${s.name}") }, modifier = Modifier.padding(end = 6.dp))
+                }
+            }
+        }
         if (suggestions.isNotEmpty()) {
             Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 4.dp)) {
                 suggestions.forEach { s ->
@@ -195,6 +226,7 @@ fun TerminalScreen(vm: NodusViewModel) {
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             FilledTonalButton(onClick = { vm.sendSpecial("esc") }) { Text("ESC") }
             FilledTonalButton(onClick = { vm.sendSpecial("tab") }) { Text("TAB") }
+            FilledTonalButton(onClick = { vm.sendSpecial("c", ctrl = true) }) { Text("CTRL+C") }
             FilledTonalButton(onClick = { ctrl = !ctrl }) { Text(if (ctrl) "CTRL*" else "CTRL") }
             FilledTonalButton(onClick = { alt = !alt }) { Text(if (alt) "ALT*" else "ALT") }
             FilledTonalButton(onClick = { vm.sendSpecial("up") }) { Text("↑") }
@@ -203,6 +235,8 @@ fun TerminalScreen(vm: NodusViewModel) {
             FilledTonalButton(onClick = { vm.sendSpecial("right") }) { Text("→") }
             FilledTonalButton(onClick = { vm.sendText("|") }) { Text("|") }
             FilledTonalButton(onClick = { vm.sendText("/") }) { Text("/") }
+            FilledTonalButton(onClick = { vm.sendText("~") }) { Text("~") }
+            FilledTonalButton(onClick = { vm.sendText("-") }) { Text("-") }
         }
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(input, { input = it }, placeholder = { Text("Command...") }, modifier = Modifier.weight(1f), singleLine = true)

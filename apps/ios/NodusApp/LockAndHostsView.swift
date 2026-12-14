@@ -9,7 +9,7 @@ struct LockView: View {
         VStack(spacing: 18) {
             Image(systemName: "lock.shield.fill")
                 .font(.system(size: 52))
-                .foregroundStyle(.blue)
+                .foregroundStyle(Color(red: 0.0, green: 0.80, blue: 0.48))
             Text("Nodus Vault")
                 .font(.largeTitle.bold())
             Text(vm.isInitialized ? "Zero-Knowledge Argon2id + XChaCha20-Poly1305" : "Create your master vault password")
@@ -62,6 +62,8 @@ struct HostsView: View {
     var onOpenSftp: () -> Void
     @State private var search = ""
     @State private var showAdd = false
+    @State private var showQuickConnect = false
+    @State private var quickTarget = ""
     @State private var newLabel = ""
     @State private var newAddr = ""
     @State private var newPort = "22"
@@ -104,7 +106,18 @@ struct HostsView: View {
             .searchable(text: $search, prompt: "Filter hosts")
             .navigationTitle("Hosts")
             .toolbar {
-                Button { showAdd = true } label: { Image(systemName: "plus") }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button { showQuickConnect = true } label: { Image(systemName: "bolt.fill") }
+                    Button { showAdd = true } label: { Image(systemName: "plus") }
+                }
+            }
+            .alert("Quick Connect", isPresented: $showQuickConnect) {
+                TextField("user@host:port", text: $quickTarget)
+                Button("Connect") {
+                    vm.quickConnect(target: quickTarget)
+                    onOpenTerminal()
+                }
+                Button("Cancel", role: .cancel) {}
             }
             .sheet(isPresented: $showAdd) {
                 NavigationStack {

@@ -37,6 +37,7 @@ class NodusViewModel(private val appContext: Context) {
     private var tunnelController: MobileTunnelController? = runCatching { MobileTunnelController() }.getOrNull()
     val usbSerial = UsbSerialBridge(appContext)
     private var pollTimer: Timer? = null
+    private var lastTerminalSeq: ULong = 0u
 
     var isInitialized by mutableStateOf(core.isInitialized())
     var isUnlocked by mutableStateOf(core.isUnlocked())
@@ -110,6 +111,7 @@ class NodusViewModel(private val appContext: Context) {
         pollTimer?.cancel()
         activeTerminal?.disconnect()
         activeTerminal = null
+        lastTerminalSeq = 0u
         NodusSessionService.stop(appContext)
         core.lock()
         isUnlocked = false
@@ -164,6 +166,7 @@ class NodusViewModel(private val appContext: Context) {
         runCatching {
             pollTimer?.cancel()
             activeTerminal?.disconnect()
+            lastTerminalSeq = 0u
             val sess = MobileTerminalSession.connectHost(core, activeVaultId, host.id, 80u, 28u)
             activeTerminal = sess
             activeHostTitle = host.label
@@ -173,17 +176,42 @@ class NodusViewModel(private val appContext: Context) {
         }.onFailure { errorMessage = it.message }
     }
 
+    fun quickConnect(raw: String) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return
+        val atIdx = trimmed.indexOf('@')
+        val (user, rest) = if (atIdx > 0 && atIdx + 1 < trimmed.length) {
+            trimmed.substring(0, atIdx) to trimmed.substring(atIdx + 1)
+        } else {
+            null to trimmed
+        }
+        val colonIdx = rest.lastIndexOf(':')
+        val parsedPort = if (colonIdx > 0) rest.substring(colonIdx + 1).toIntOrNull() else null
+        val addr = if (parsedPort != null) rest.substring(0, colonIdx) else rest
+        val port = parsedPort ?: 22
+        runCatching {
+            val hid = core.upsertHost(activeVaultId, null, trimmed, addr, port.toUShort(), "ssh", user, listOf("quick-connect"))
+            refreshAll()
+            hosts.firstOrNull { it.id == hid }?.let { connectHost(it) }
+        }.onFailure { errorMessage = it.message }
+    }
+
     fun startLocalEmulator() {
         pollTimer?.cancel()
+        lastTerminalSeq = 0u
         val emu = MobileTerminalSession.newEmulator(80u, 24u)
         emu.feedRawBytes("Nodus Android VT100 Emulator Ready\r\n".toByteArray())
         activeTerminal = emu
         activeHostTitle = "Local Emulator"
         activeHostId = null
-        terminalSnapshot = emu.snapshotLines(selectedThemeId)
+        val snap = emu.snapshotLines(selectedThemeId)
+        lastTerminalSeq = snap.seq
+        terminalSnapshot = snap
     }
 
     fun openUsbOtgSerial(baudRate: Int = 115200): Boolean {
+        pollTimer?.cancel()
+        lastTerminalSeq = 0u
         val emu = MobileTerminalSession.newEmulator(80u, 24u)
         val ok = usbSerial.openFirstAvailable(baudRate) { bytes ->
             emu.feedRawBytes(bytes)
@@ -204,22 +232,35 @@ class NodusViewModel(private val appContext: Context) {
             scheduleAtFixedRate(object : TimerTask() {
                 override fun run() {
                     val sess = activeTerminal ?: return
-                    terminalSnapshot = sess.snapshotLines(selectedThemeId)
+                    val snap = sess.snapshotIfDirty(lastTerminalSeq, selectedThemeId) ?: return
+                    lastTerminalSeq = snap.seq
+                    terminalSnapshot = snap
                 }
-            }, 40L, 60L)
+            }, 30L, 33L)
         }
     }
 
     fun sendText(txt: String) {
         val sess = activeTerminal ?: return
         sess.sendInput(txt.toByteArray())
-        terminalSnapshot = sess.snapshotLines(selectedThemeId)
+        sess.snapshotIfDirty(lastTerminalSeq, selectedThemeId)?.let { snap ->
+            lastTerminalSeq = snap.seq
+            terminalSnapshot = snap
+        }
     }
 
     fun sendSpecial(key: String, ctrl: Boolean = false, alt: Boolean = false) {
         val sess = activeTerminal ?: return
         sess.sendSpecialKey(key, ctrl, alt, false)
-        terminalSnapshot = sess.snapshotLines(selectedThemeId)
+        sess.snapshotIfDirty(lastTerminalSeq, selectedThemeId)?.let { snap ->
+            lastTerminalSeq = snap.seq
+            terminalSnapshot = snap
+        }
+    }
+
+    fun runSnippet(script: String) {
+        val rendered = runCatching { core.renderSnippetText(script, "{}") }.getOrDefault(script)
+        sendText(rendered.trimEnd() + "\r")
     }
 
     fun openSftp(host: MobileHost) {

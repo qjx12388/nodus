@@ -44,6 +44,7 @@ final class NodusViewModel: ObservableObject {
 
     private let tunnelController: MobileTunnelController?
     private var pollTimer: Timer?
+    private var lastTerminalSeq: UInt64 = 0
 
     init() {
         let docs = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -116,6 +117,7 @@ final class NodusViewModel: ObservableObject {
         pollTimer?.invalidate()
         activeTerminal?.disconnect()
         activeTerminal = nil
+        lastTerminalSeq = 0
         core.lock()
         isUnlocked = false
     }
@@ -179,6 +181,7 @@ final class NodusViewModel: ObservableObject {
         do {
             pollTimer?.invalidate()
             activeTerminal?.disconnect()
+            lastTerminalSeq = 0
             let sess = try MobileTerminalSession.connectHost(
                 core: core,
                 vaultId: activeVaultId,
@@ -195,21 +198,66 @@ final class NodusViewModel: ObservableObject {
         }
     }
 
+    func quickConnect(target: String) {
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var user: String? = nil
+        var rest = trimmed
+        if let at = trimmed.firstIndex(of: "@") {
+            let u = String(trimmed[..<at])
+            let r = String(trimmed[trimmed.index(after: at)...])
+            if !u.isEmpty && !r.isEmpty {
+                user = u
+                rest = r
+            }
+        }
+        var addr = rest
+        var port: UInt16 = 22
+        if let colon = rest.lastIndex(of: ":"), let parsed = UInt16(rest[rest.index(after: colon)...]) {
+            addr = String(rest[..<colon])
+            port = parsed
+        }
+        do {
+            let hid = try core.upsertHost(
+                vaultId: activeVaultId,
+                hostId: nil,
+                label: trimmed,
+                address: addr,
+                port: port,
+                protocol: "ssh",
+                username: user,
+                tags: ["quick-connect"]
+            )
+            refreshAll()
+            if let host = hosts.first(where: { $0.id == hid }) {
+                connectHost(host)
+            }
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
     func openLocalEmulator() {
         pollTimer?.invalidate()
+        lastTerminalSeq = 0
         let emu = MobileTerminalSession.newEmulator(cols: 80, rows: 24)
         emu.feedRawBytes(bytes: Data("Nodus Mobile Terminal Ready (VT100/ANSI)\r\n".utf8))
         activeTerminal = emu
         activeHostTitle = "Local Emulator"
         activeHostId = nil
-        terminalSnapshot = emu.snapshotLines(themeId: selectedThemeId)
+        let snap = emu.snapshotLines(themeId: selectedThemeId)
+        lastTerminalSeq = snap.seq
+        terminalSnapshot = snap
     }
 
     private func startPollingTerminal() {
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, let sess = self.activeTerminal else { return }
-                self.terminalSnapshot = sess.snapshotLines(themeId: self.selectedThemeId)
+                if let snap = sess.snapshotIfDirty(lastSeq: self.lastTerminalSeq, themeId: self.selectedThemeId) {
+                    self.lastTerminalSeq = snap.seq
+                    self.terminalSnapshot = snap
+                }
             }
         }
     }
@@ -217,13 +265,24 @@ final class NodusViewModel: ObservableObject {
     func sendTerminalText(_ text: String) {
         guard let sess = activeTerminal else { return }
         sess.sendInput(bytes: Data(text.utf8))
-        terminalSnapshot = sess.snapshotLines(themeId: selectedThemeId)
+        if let snap = sess.snapshotIfDirty(lastSeq: lastTerminalSeq, themeId: selectedThemeId) {
+            lastTerminalSeq = snap.seq
+            terminalSnapshot = snap
+        }
     }
 
     func sendSpecialKey(_ name: String, ctrl: Bool = false, alt: Bool = false) {
         guard let sess = activeTerminal else { return }
         sess.sendSpecialKey(keyName: name, ctrl: ctrl, alt: alt, shift: false)
-        terminalSnapshot = sess.snapshotLines(themeId: selectedThemeId)
+        if let snap = sess.snapshotIfDirty(lastSeq: lastTerminalSeq, themeId: selectedThemeId) {
+            lastTerminalSeq = snap.seq
+            terminalSnapshot = snap
+        }
+    }
+
+    func runSnippet(_ snippet: MobileSnippet) {
+        let rendered = (try? core.renderSnippetText(script: snippet.script, varsJson: "{}")) ?? snippet.script
+        sendTerminalText(rendered.trimmingCharacters(in: .newlines) + "\r")
     }
 
     func openSftp(for host: MobileHost) {

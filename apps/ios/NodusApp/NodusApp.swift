@@ -14,6 +14,7 @@ struct NodusApp: App {
                 }
             }
             .preferredColorScheme(vm.activeTheme?.isDark == false ? .light : .dark)
+            .tint(Color(red: 0.0, green: 0.80, blue: 0.48))
         }
     }
 }

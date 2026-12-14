@@ -20,6 +20,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
 import dev.nodus.app.ui.HostsScreen
 import dev.nodus.app.ui.KeychainScreen
@@ -53,7 +54,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            val termiusDark = darkColorScheme(
+                primary = Color(0xFF00CC7A),
+                onPrimary = Color(0xFF0B1219),
+                secondary = Color(0xFF5294FF),
+                background = Color(0xFF141724),
+                surface = Color(0xFF1A1F2E),
+                surfaceVariant = Color(0xFF23293D),
+                onBackground = Color(0xFFD7DAE0),
+                onSurface = Color(0xFFD7DAE0)
+            )
+            MaterialTheme(colorScheme = termiusDark) {
                 val snackbarHostState = remember { SnackbarHostState() }
                 LaunchedEffect(vm.errorMessage, vm.statusMessage) {
                     val msg = vm.errorMessage ?: vm.statusMessage

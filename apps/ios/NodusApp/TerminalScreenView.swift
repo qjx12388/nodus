@@ -6,6 +6,7 @@ struct TerminalScreenView: View {
     @State private var ctrlActive = false
     @State private var altActive = false
     @State private var showAi = false
+    @State private var showSnippets = false
     @State private var aiGoal = ""
 
     var suggestions: [String] {
@@ -67,11 +68,25 @@ struct TerminalScreenView: View {
                     }
                 }
 
+                if showSnippets && !vm.snippets.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(vm.snippets, id: \.id) { snip in
+                                Button("▶ \(snip.name)") { vm.runSnippet(snip) }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                            }
+                        }
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                    }
+                }
+
                 // Touch-first accessory bar
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         Button("ESC") { vm.sendSpecialKey("esc") }
                         Button("TAB") { vm.sendSpecialKey("tab") }
+                        Button("CTRL+C") { vm.sendSpecialKey("c", ctrl: true) }
                         Button(ctrlActive ? "CTRL*" : "CTRL") { ctrlActive.toggle() }
                         Button(altActive ? "ALT*" : "ALT") { altActive.toggle() }
                         Button("↑") { vm.sendSpecialKey("up") }
@@ -80,6 +95,9 @@ struct TerminalScreenView: View {
                         Button("→") { vm.sendSpecialKey("right") }
                         Button("|") { vm.sendTerminalText("|") }
                         Button("/") { vm.sendTerminalText("/") }
+                        Button("~") { vm.sendTerminalText("~") }
+                        Button("-") { vm.sendTerminalText("-") }
+                        Button("Snips") { showSnippets.toggle() }
                         Button("AI") { showAi.toggle() }
                     }
                     .buttonStyle(.bordered)

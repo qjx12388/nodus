@@ -49,8 +49,12 @@ final class NodusCoreTests: XCTestCase {
         XCTAssertTrue(core.isUnlocked())
 
         let emu = MobileTerminalSession.newEmulator(cols: 80, rows: 24)
+        let snap0 = emu.snapshotIfDirty(lastSeq: 0, themeId: "termius-dark")
+        XCTAssertNotNil(snap0)
+        XCTAssertNil(emu.snapshotIfDirty(lastSeq: snap0!.seq, themeId: "termius-dark"))
         emu.feedRawBytes(bytes: Data("iOS Simulator VT100 OK\r\n".utf8))
-        let snap = emu.snapshotLines(themeId: "termius-dark")
+        let snap = emu.snapshotIfDirty(lastSeq: snap0!.seq, themeId: "termius-dark")!
+        XCTAssertTrue(snap.seq > snap0!.seq)
         XCTAssertTrue(snap.lines[0].contains("iOS Simulator VT100 OK"))
     }
 }

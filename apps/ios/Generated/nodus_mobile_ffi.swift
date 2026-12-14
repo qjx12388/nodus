@@ -974,6 +974,8 @@ public func FfiConverterTypeMobileShareSession_lift(_ handle: UInt64) throws -> 
 
 public protocol MobileTerminalSessionProtocol: AnyObject, Sendable {
     
+    func buildSnapshot(seq: UInt64, themeId: String)  -> MobileTerminalSnapshot
+    
     func disconnect() 
     
     func feedRawBytes(bytes: Data) 
@@ -983,6 +985,8 @@ public protocol MobileTerminalSessionProtocol: AnyObject, Sendable {
     func sendInput(bytes: Data) 
     
     func sendSpecialKey(keyName: String, ctrl: Bool, alt: Bool, shift: Bool) 
+    
+    func snapshotIfDirty(lastSeq: UInt64, themeId: String)  -> MobileTerminalSnapshot?
     
     func snapshotLines(themeId: String)  -> MobileTerminalSnapshot
     
@@ -1065,6 +1069,17 @@ public static func newEmulator(cols: UInt32, rows: UInt32) -> MobileTerminalSess
     
 
     
+open func buildSnapshot(seq: UInt64, themeId: String) -> MobileTerminalSnapshot  {
+    return try!  FfiConverterTypeMobileTerminalSnapshot_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nodus_mobile_ffi_fn_method_mobileterminalsession_build_snapshot(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(seq),
+        FfiConverterString.lower(themeId),uniffiCallStatus
+    )
+})
+}
+    
 open func disconnect()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_nodus_mobile_ffi_fn_method_mobileterminalsession_disconnect(
@@ -1111,6 +1126,17 @@ open func sendSpecialKey(keyName: String, ctrl: Bool, alt: Bool, shift: Bool)  {
         FfiConverterBool.lower(shift),uniffiCallStatus
     )
 }
+}
+    
+open func snapshotIfDirty(lastSeq: UInt64, themeId: String) -> MobileTerminalSnapshot?  {
+    return try!  FfiConverterOptionTypeMobileTerminalSnapshot.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nodus_mobile_ffi_fn_method_mobileterminalsession_snapshot_if_dirty(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(lastSeq),
+        FfiConverterString.lower(themeId),uniffiCallStatus
+    )
+})
 }
     
 open func snapshotLines(themeId: String) -> MobileTerminalSnapshot  {
@@ -2478,6 +2504,7 @@ public func FfiConverterTypeMobileSyncReport_lift(_ buf: RustBuffer) throws -> M
 
 
 public struct MobileTerminalSnapshot: Equatable, Hashable {
+    public var seq: UInt64
     public var cols: UInt32
     public var rows: UInt32
     public var cursorRow: UInt32
@@ -2488,7 +2515,8 @@ public struct MobileTerminalSnapshot: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(cols: UInt32, rows: UInt32, cursorRow: UInt32, cursorCol: UInt32, lines: [String], status: String, cwd: String?) {
+    public init(seq: UInt64, cols: UInt32, rows: UInt32, cursorRow: UInt32, cursorCol: UInt32, lines: [String], status: String, cwd: String?) {
+        self.seq = seq
         self.cols = cols
         self.rows = rows
         self.cursorRow = cursorRow
@@ -2514,6 +2542,7 @@ public struct FfiConverterTypeMobileTerminalSnapshot: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileTerminalSnapshot {
         return
             try MobileTerminalSnapshot(
+                seq: FfiConverterUInt64.read(from: &buf), 
                 cols: FfiConverterUInt32.read(from: &buf), 
                 rows: FfiConverterUInt32.read(from: &buf), 
                 cursorRow: FfiConverterUInt32.read(from: &buf), 
@@ -2525,6 +2554,7 @@ public struct FfiConverterTypeMobileTerminalSnapshot: FfiConverterRustBuffer {
     }
 
     public static func write(_ value: MobileTerminalSnapshot, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.seq, into: &buf)
         FfiConverterUInt32.write(value.cols, into: &buf)
         FfiConverterUInt32.write(value.rows, into: &buf)
         FfiConverterUInt32.write(value.cursorRow, into: &buf)
@@ -2890,6 +2920,30 @@ fileprivate struct FfiConverterOptionTypeMobileShareInfo: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeMobileTerminalSnapshot: FfiConverterRustBuffer {
+    typealias SwiftType = MobileTerminalSnapshot?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobileTerminalSnapshot.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobileTerminalSnapshot.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
     typealias SwiftType = [String]
 
@@ -3179,6 +3233,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nodus_mobile_ffi_checksum_method_mobilesharesession_send_output() != 47123) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nodus_mobile_ffi_checksum_method_mobileterminalsession_build_snapshot() != 43051) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nodus_mobile_ffi_checksum_method_mobileterminalsession_disconnect() != 2848) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3192,6 +3249,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nodus_mobile_ffi_checksum_method_mobileterminalsession_send_special_key() != 1279) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nodus_mobile_ffi_checksum_method_mobileterminalsession_snapshot_if_dirty() != 23344) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nodus_mobile_ffi_checksum_method_mobileterminalsession_snapshot_lines() != 51453) {
