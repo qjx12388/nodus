@@ -109,7 +109,7 @@ mod tests {
         let mut pty =
             LocalPtySession::spawn(Some(cmd), None, 80, 24, &Default::default()).unwrap();
         #[cfg(windows)]
-        pty.send_input(b"set X=NODUS_PTY&& echo %X%_OK\r\nexit\r\n".to_vec());
+        pty.send_input(b"set X=NODUS_PTY\r\necho %X%_OK\r\nexit\r\n".to_vec());
 
         let theme = find_theme("nodus-dark").unwrap();
         let mut engine = TerminalEngine::new(80, 24, 500);
