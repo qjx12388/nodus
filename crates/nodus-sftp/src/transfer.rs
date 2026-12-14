@@ -1,4 +1,6 @@
-use russh_sftp::protocol::{FileAttributes, OpenFlags};
+#[cfg(unix)]
+use russh_sftp::protocol::FileAttributes;
+use russh_sftp::protocol::OpenFlags;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
