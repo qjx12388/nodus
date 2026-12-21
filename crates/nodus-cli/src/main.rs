@@ -7,8 +7,9 @@ use nodus_ai::{AiClient, AiProviderConfig, AutocompleteEngine, SecretRedactor};
 use nodus_cloud::{sync_integration_live, CloudEndpointOverrides};
 use nodus_core::{
     extract_variables, render_snippet, CloudCredentials, CloudIntegration, EffectiveHostConfig,
-    Host, HostGroup, IpPreference, KeyAlgorithm, KnownHost, PortForwardKind, PortForwardRule,
-    ProtocolKind, Snippet, Vault, VaultEntity, VaultKind, VaultPermission, VaultRole,
+    HlcTimestamp, Host, HostGroup, IpPreference, KeyAlgorithm, KnownHost, MoshOptions,
+    PortForwardKind, PortForwardRule, ProtocolKind, SerialOptions, Snippet, SshOverrides,
+    TelnetOptions, Vault, VaultEntity, VaultKind, VaultPermission, VaultRole,
 };
 use nodus_crypto::{
     create_vault_key_grant, rotate_vault_key, KdfParams, RecoveryKey, VaultKey, VaultMemberTarget,
@@ -17,8 +18,8 @@ use nodus_mosh::{bootstrap_mosh, MoshSession};
 use nodus_serial::{list_serial_ports, open_serial};
 use nodus_sftp::{ConflictPolicy, SftpClient, TransferQueue};
 use nodus_ssh::{
-    deploy_public_key, generate_keypair, AcceptUnknownOnceVerifier, AuthPrompter, SshConnection,
-    TunnelManager,
+    deploy_public_key, generate_keypair, AuthPrompter, HostKeyDecision, HostKeyPrompt,
+    KnownHostVerifier, SshConnection, TunnelManager,
 };
 use nodus_sync::{
     AuthSession, GuestShareEvent, HostShareEvent, LiveShareGuest, LiveShareHost, LoginPayload,
@@ -524,8 +525,65 @@ fn resolve_jump_chain_handles(
     Ok(chain)
 }
 
+struct CliTofuVerifier;
+
+#[async_trait::async_trait]
+impl KnownHostVerifier for CliTofuVerifier {
+    async fn on_unknown_host(&self, _prompt: HostKeyPrompt) -> HostKeyDecision {
+        HostKeyDecision::TrustAndRemember
+    }
+}
+
+fn persist_cli_known_hosts(store: &mut VaultStore, vid: Uuid, newly_trusted: &[KnownHost]) {
+    for kh in newly_trusted {
+        if let Ok(hlc) = store.next_hlc() {
+            let mut rec = kh.clone();
+            rec.vault_id = vid;
+            rec.updated_hlc = hlc;
+            let _ = store.put_entity(VaultEntity::KnownHost(rec));
+        }
+    }
+}
+
+fn parse_direct_ssh_target(raw: &str) -> Option<(Option<String>, String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    let has_marker = trimmed.contains('@') || trimmed.contains(':') || trimmed.contains('.');
+    if !has_marker && trimmed != "localhost" {
+        return None;
+    }
+    let (user, host_port) = if let Some((u, rest)) = trimmed.split_once('@') {
+        if u.is_empty() || rest.is_empty() {
+            return None;
+        }
+        (Some(u.to_string()), rest)
+    } else {
+        (None, trimmed)
+    };
+    let (host, port) = if host_port.starts_with('[') {
+        let (h, rest) = host_port.strip_prefix('[')?.split_once(']')?;
+        let p = if rest.is_empty() {
+            22
+        } else {
+            rest.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        (h.to_string(), p)
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        let p = p_str.parse::<u16>().ok()?;
+        (h.to_string(), p)
+    } else {
+        (host_port.to_string(), 22)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((user, host, port))
+}
+
 async fn connect_ssh_for_host(
-    store: &VaultStore,
+    store: &mut VaultStore,
     vid: Uuid,
     target: &str,
 ) -> Result<(Host, Arc<SshConnection>)> {
@@ -535,10 +593,11 @@ async fn connect_ssh_for_host(
     let conn = SshConnection::connect_chain(
         &chain,
         khs,
-        Arc::new(AcceptUnknownOnceVerifier),
+        Arc::new(CliTofuVerifier),
         &CliPrompter,
     )
     .await?;
+    persist_cli_known_hosts(store, vid, &conn.newly_trusted_hosts);
     Ok((host, Arc::new(conn)))
 }
 
@@ -679,13 +738,14 @@ async fn main() -> Result<()> {
             match cmd {
                 HostCmd::Ls => {
                     for h in store.list_hosts(vid)? {
+                        let port = if h.protocol == ProtocolKind::Telnet {
+                            h.telnet.port
+                        } else {
+                            h.ssh.port.unwrap_or(22)
+                        };
                         println!(
                             "{}\t{}\t{:?}\t{}:{}",
-                            h.id,
-                            h.label,
-                            h.protocol,
-                            h.address,
-                            h.ssh.port.unwrap_or(22)
+                            h.id, h.label, h.protocol, h.address, port
                         );
                     }
                 }
@@ -797,7 +857,7 @@ async fn main() -> Result<()> {
                         .into_iter()
                         .find(|k| k.label == *key_label)
                         .ok_or_else(|| anyhow!("key '{key_label}' not found"))?;
-                    let (_, conn) = connect_ssh_for_host(&store, vid, host_target).await?;
+                    let (_, conn) = connect_ssh_for_host(&mut store, vid, host_target).await?;
                     deploy_public_key(&conn, &key.public_key_openssh).await?;
                     println!("Deployed public key '{}' to '{}'", key.label, host_target);
                 }
@@ -883,16 +943,20 @@ async fn main() -> Result<()> {
                             let conn = SshConnection::connect_chain(
                                 &chain,
                                 kh_clone,
-                                Arc::new(AcceptUnknownOnceVerifier),
+                                Arc::new(CliTofuVerifier),
                                 &CliPrompter,
                             )
                             .await?;
+                            let trusted = conn.newly_trusted_hosts.clone();
                             let out = conn.exec_command(&cmd, &BTreeMap::new()).await?;
-                            Ok::<(String, nodus_ssh::ExecOutput), anyhow::Error>((label, out))
+                            Ok::<(String, nodus_ssh::ExecOutput, Vec<KnownHost>), anyhow::Error>((
+                                label, out, trusted,
+                            ))
                         }));
                     }
                     for j in handles {
-                        let (label, out) = j.await??;
+                        let (label, out, trusted) = j.await??;
+                        persist_cli_known_hosts(&mut store, vid, &trusted);
                         println!("=== [{label}] (exit={:?}) ===", out.exit_code);
                         print!("{}", String::from_utf8_lossy(&out.stdout));
                         if !out.stderr.is_empty() {
@@ -932,9 +996,101 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
 
-            let store = open_and_unlock(&cli, &db_path)?;
-            let vid = store.personal_vault_id()?;
-            let host = find_host_by_label_or_id(&store, vid, target)?;
+            let direct_spec = parse_direct_ssh_target(target);
+            let can_try_vault = VaultStore::is_initialized(&db_path)
+                && (cli.password.is_some() || direct_spec.is_none());
+
+            let (mut store_opt, vid_opt, host_opt) = if can_try_vault {
+                let st = open_and_unlock(&cli, &db_path)?;
+                let vid = st.personal_vault_id()?;
+                match find_host_by_label_or_id(&st, vid, target) {
+                    Ok(h) => (Some(st), Some(vid), Some(h)),
+                    Err(_) if direct_spec.is_some() => (Some(st), Some(vid), None),
+                    Err(e) => return Err(e),
+                }
+            } else if direct_spec.is_some() {
+                (None, None, None)
+            } else {
+                let st = open_and_unlock(&cli, &db_path)?;
+                let vid = st.personal_vault_id()?;
+                let h = find_host_by_label_or_id(&st, vid, target)?;
+                (Some(st), Some(vid), Some(h))
+            };
+
+            let Some(host) = host_opt else {
+                let (user, address, port) = direct_spec
+                    .ok_or_else(|| anyhow!("host '{target}' not found"))?;
+                let transient_host = Host {
+                    id: Uuid::now_v7(),
+                    vault_id: vid_opt.unwrap_or_else(Uuid::nil),
+                    group_id: None,
+                    label: target.to_string(),
+                    address,
+                    protocol: ProtocolKind::Ssh,
+                    username_override: user.clone(),
+                    identity_id: None,
+                    jump_chain: None,
+                    proxy: None,
+                    ssh: SshOverrides {
+                        port: Some(port),
+                        ..Default::default()
+                    },
+                    mosh: MoshOptions::default(),
+                    telnet: TelnetOptions::default(),
+                    serial: SerialOptions::default(),
+                    terminal_theme_id: None,
+                    startup_snippet_id: None,
+                    env: BTreeMap::new(),
+                    tags: vec![],
+                    notes: String::new(),
+                    cloud_origin: None,
+                    stale: false,
+                    updated_hlc: HlcTimestamp::now("cli"),
+                    deleted: false,
+                };
+                let eff = EffectiveHostConfig::resolve(&transient_host, &HashMap::new())?;
+                let default_user = std::env::var("USER")
+                    .or_else(|_| std::env::var("USERNAME"))
+                    .unwrap_or_else(|_| "root".into());
+                let handle =
+                    OpaqueAuthHandle::unauthenticated(eff, user.unwrap_or(default_user));
+                let khs: Arc<RwLock<Vec<KnownHost>>> = match (store_opt.as_ref(), vid_opt) {
+                    (Some(st), Some(vid)) => Arc::new(RwLock::new(st.list_known_hosts(vid)?)),
+                    _ => Arc::new(RwLock::new(Vec::new())),
+                };
+                let conn = SshConnection::connect_chain(
+                    &[handle],
+                    khs,
+                    Arc::new(CliTofuVerifier),
+                    &CliPrompter,
+                )
+                .await?;
+                if let (Some(st), Some(vid)) = (store_opt.as_mut(), vid_opt) {
+                    persist_cli_known_hosts(st, vid, &conn.newly_trusted_hosts);
+                }
+                let shell = conn
+                    .open_shell("xterm-256color", cols as u32, rows as u32, None)
+                    .await?;
+                let tx = shell.input_sender();
+                let tx2 = tx.clone();
+                run_raw_tty_bridge(
+                    shell.rx_output,
+                    move |b| {
+                        let _ = tx.send(nodus_ssh::ShellCommand::Input(b));
+                    },
+                    move |c, r| {
+                        let _ = tx2.send(nodus_ssh::ShellCommand::Resize {
+                            cols: c as u32,
+                            rows: r as u32,
+                        });
+                    },
+                    recorder,
+                )
+                .await?;
+                return Ok(());
+            };
+            let store = store_opt.as_mut().expect("saved host requires unlocked vault");
+            let vid = vid_opt.expect("saved host requires vault id");
 
             match host.protocol {
                 ProtocolKind::Local => {
@@ -983,7 +1139,7 @@ async fn main() -> Result<()> {
                     .await?;
                 }
                 ProtocolKind::Mosh => {
-                    let (_, conn) = connect_ssh_for_host(&store, vid, target).await?;
+                    let (_, conn) = connect_ssh_for_host(store, vid, target).await?;
                     let info = bootstrap_mosh(&conn, &host.mosh).await?;
                     let sess = MoshSession::connect(info, host.mosh.predict_mode).await?;
                     let tx = sess.cmd_sender();
@@ -1004,7 +1160,7 @@ async fn main() -> Result<()> {
                     .await?;
                 }
                 ProtocolKind::Ssh => {
-                    let (_, conn) = connect_ssh_for_host(&store, vid, target).await?;
+                    let (_, conn) = connect_ssh_for_host(store, vid, target).await?;
                     let shell = conn
                         .open_shell("xterm-256color", cols as u32, rows as u32, None)
                         .await?;
@@ -1028,9 +1184,9 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Sftp { target, cmd } => {
-            let store = open_and_unlock(&cli, &db_path)?;
+            let mut store = open_and_unlock(&cli, &db_path)?;
             let vid = store.personal_vault_id()?;
-            let (_, conn) = connect_ssh_for_host(&store, vid, target).await?;
+            let (_, conn) = connect_ssh_for_host(&mut store, vid, target).await?;
             let sftp = SftpClient::connect(conn).await?;
             let queue = TransferQueue::new();
             match cmd {
@@ -1115,7 +1271,7 @@ async fn main() -> Result<()> {
                         .find(|t| t.label == *label)
                         .ok_or_else(|| anyhow!("tunnel '{label}' not found"))?;
                     let host = store.get_host(vid, rule.host_id)?;
-                    let (_, conn) = connect_ssh_for_host(&store, vid, &host.label).await?;
+                    let (_, conn) = connect_ssh_for_host(&mut store, vid, &host.label).await?;
                     let tm = TunnelManager::new();
                     let bound = tm.start_tunnel(rule, conn).await?;
                     println!("Tunnel '{label}' listening on {bound} (Ctrl+C to stop)");
@@ -1550,4 +1706,45 @@ fn parse_var_map(vars: &[String]) -> Result<BTreeMap<String, String>> {
         map.insert(k.to_string(), v.to_string());
     }
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_direct_ssh_target;
+
+    #[test]
+    fn parse_direct_ssh_target_handles_valid_and_label_inputs() {
+        assert_eq!(
+            parse_direct_ssh_target("ubuntu@10.0.1.5"),
+            Some((Some("ubuntu".into()), "10.0.1.5".into(), 22))
+        );
+        assert_eq!(
+            parse_direct_ssh_target("ubuntu@10.0.1.5:2222"),
+            Some((Some("ubuntu".into()), "10.0.1.5".into(), 2222))
+        );
+        assert_eq!(
+            parse_direct_ssh_target("admin@[::1]:2200"),
+            Some((Some("admin".into()), "::1".into(), 2200))
+        );
+        assert_eq!(
+            parse_direct_ssh_target("[::1]:2200"),
+            Some((None, "::1".into(), 2200))
+        );
+        assert_eq!(
+            parse_direct_ssh_target("localhost"),
+            Some((None, "localhost".into(), 22))
+        );
+        assert_eq!(
+            parse_direct_ssh_target("127.0.0.1:2222"),
+            Some((None, "127.0.0.1".into(), 2222))
+        );
+        assert_eq!(
+            parse_direct_ssh_target("example.com"),
+            Some((None, "example.com".into(), 22))
+        );
+        assert_eq!(parse_direct_ssh_target("prod-web"), None);
+        assert_eq!(parse_direct_ssh_target("user@"), None);
+        assert_eq!(parse_direct_ssh_target("@host"), None);
+        assert_eq!(parse_direct_ssh_target("host:notaport"), None);
+    }
 }
