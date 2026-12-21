@@ -129,17 +129,26 @@ impl TransferQueue {
         if let Some(c) = self.controls.lock().await.get(&id) {
             c.pause();
         }
+        if let Some(s) = self.snapshots.lock().await.get_mut(&id) {
+            s.status = TransferStatus::Paused;
+        }
     }
 
     pub async fn resume(&self, id: Uuid) {
         if let Some(c) = self.controls.lock().await.get(&id) {
             c.resume();
         }
+        if let Some(s) = self.snapshots.lock().await.get_mut(&id) {
+            s.status = TransferStatus::Running;
+        }
     }
 
     pub async fn cancel(&self, id: Uuid) {
         if let Some(c) = self.controls.lock().await.get(&id) {
             c.cancel();
+        }
+        if let Some(s) = self.snapshots.lock().await.get_mut(&id) {
+            s.status = TransferStatus::Cancelled;
         }
     }
 

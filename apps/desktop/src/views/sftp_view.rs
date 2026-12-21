@@ -36,9 +36,12 @@ pub struct SftpView {
     selected_right: Option<String>,
     show_bookmarks: bool,
     show_hidden: bool,
+    show_mkdir_bar: bool,
+    show_chmod_bar: bool,
     in_flight_ops: usize,
     pending_left_path: Option<String>,
     pending_right_path: Option<String>,
+    pending_refresh: bool,
     cached_transfers: Vec<TransferProgress>,
     _subs: Vec<gpui::Subscription>,
 }
@@ -104,9 +107,12 @@ impl SftpView {
             selected_right: None,
             show_bookmarks: false,
             show_hidden: false,
+            show_mkdir_bar: false,
+            show_chmod_bar: false,
             in_flight_ops: 0,
             pending_left_path: None,
             pending_right_path: None,
+            pending_refresh: false,
             cached_transfers: Vec::new(),
             _subs: vec![sub_l, sub_r, sub_f],
         }
@@ -231,11 +237,25 @@ impl SftpView {
             .unwrap_or(&src_path)
             .to_string();
 
-        let (src_target, dst_target, policy) = {
+        let (src_target, dst_target, policy, is_dir) = {
             let st = self.sftp_state.lock().unwrap();
             match from {
-                PaneSide::Left => (st.left_target.clone(), st.right_target.clone(), st.conflict_policy),
-                PaneSide::Right => (st.right_target.clone(), st.left_target.clone(), st.conflict_policy),
+                PaneSide::Left => {
+                    let is_dir = st
+                        .left_entries
+                        .iter()
+                        .find(|r| r.full_path == src_path)
+                        .is_some_and(|r| r.is_dir);
+                    (st.left_target.clone(), st.right_target.clone(), st.conflict_policy, is_dir)
+                }
+                PaneSide::Right => {
+                    let is_dir = st
+                        .right_entries
+                        .iter()
+                        .find(|r| r.full_path == src_path)
+                        .is_some_and(|r| r.is_dir);
+                    (st.right_target.clone(), st.left_target.clone(), st.conflict_policy, is_dir)
+                }
             }
         };
 
@@ -252,14 +272,28 @@ impl SftpView {
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
             let res = match (src_target, dst_target) {
+                (SftpPaneTarget::Local(_), SftpPaneTarget::Remote { client, .. }) if is_dir => queue
+                    .upload_dir_recursive(&client, PathBuf::from(src_path).as_path(), &dst_path, policy, None)
+                    .await
+                    .map(|_| ()),
                 (SftpPaneTarget::Local(_), SftpPaneTarget::Remote { client, .. }) => queue
                     .upload_file(&client, PathBuf::from(src_path).as_path(), &dst_path, false, policy, None)
+                    .await
+                    .map(|_| ()),
+                (SftpPaneTarget::Remote { client, .. }, SftpPaneTarget::Local(_)) if is_dir => queue
+                    .download_dir_recursive(&client, &src_path, PathBuf::from(dst_path).as_path(), policy, None)
                     .await
                     .map(|_| ()),
                 (SftpPaneTarget::Remote { client, .. }, SftpPaneTarget::Local(_)) => queue
                     .download_file(&client, &src_path, PathBuf::from(dst_path).as_path(), false, policy, None)
                     .await
                     .map(|_| ()),
+                (
+                    SftpPaneTarget::Remote { .. },
+                    SftpPaneTarget::Remote { .. },
+                ) if is_dir => Err(nodus_sftp::SftpError::InvalidPath(
+                    "Remote-to-remote directory transfer is not supported yet".into(),
+                )),
                 (
                     SftpPaneTarget::Remote { client: c1, .. },
                     SftpPaneTarget::Remote { client: c2, .. },
@@ -276,10 +310,14 @@ impl SftpView {
             if let Ok(res) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
                     this.in_flight_ops = this.in_flight_ops.saturating_sub(1);
+                    let ok = res.is_ok();
                     this.sftp_state.lock().unwrap().status_message = Some(match res {
                         Ok(()) => format!("Transferred {file_name}"),
                         Err(e) => format!("Transfer failed: {e}"),
                     });
+                    if ok {
+                        this.pending_refresh = true;
+                    }
                     this.sync_transfers_cache();
                     this.desktop_state.lock().unwrap().bump_ui_epoch();
                     cx.notify();
@@ -511,6 +549,7 @@ impl SftpView {
                 self.navigate(PaneSide::Left, home.to_string_lossy().to_string(), window, cx);
             }
             Some(hid) => {
+                let prev_active = self.desktop_state.lock().unwrap().active_tab_id;
                 let new_tab = self.desktop_state.lock().unwrap().open_sftp_for_host(hid);
                 // Extract the SftpClient from the temporary connection tab or connect directly
                 if let Ok(temp_tab_id) = new_tab {
@@ -525,6 +564,7 @@ impl SftpView {
                         }
                     });
                     ds.close_tab(temp_tab_id);
+                    ds.active_tab_id = prev_active;
                     if let Some(target) = sftp_target {
                         let p = target_path_string(&target);
                         self.sftp_state.lock().unwrap().left_target = target;
@@ -545,6 +585,10 @@ impl Render for SftpView {
         }
         if let Some(rp) = self.pending_right_path.take() {
             self.right_path_input.update(cx, |i, cx| i.set_value(&rp, window, cx));
+        }
+        if self.pending_refresh {
+            self.pending_refresh = false;
+            self.refresh_both(window, cx);
         }
         self.sync_transfers_cache();
 
@@ -607,13 +651,18 @@ impl Render for SftpView {
                             .child(IconName::Folder)
                             .child(div().text_sm().font_semibold().child(title))
                             .child(
-                                Button::new("sftp-bookmarks-btn")
+                                Button::new("sftp-hidden-btn")
                                     .compact()
-                                    .ghost()
-                                    .icon(IconName::Bookmark)
-                                    .label("Bookmarks")
+                                    .when(self.show_hidden, |b| b.primary())
+                                    .when(!self.show_hidden, |b| b.ghost())
+                                    .icon(if self.show_hidden {
+                                        IconName::Eye
+                                    } else {
+                                        IconName::EyeOff
+                                    })
+                                    .label("Dotfiles")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_bookmarks = !this.show_bookmarks;
+                                        this.show_hidden = !this.show_hidden;
                                         cx.notify();
                                     })),
                             )
@@ -633,17 +682,17 @@ impl Render for SftpView {
                                     })),
                             )
                             .child(
-                                Button::new("sftp-hidden-btn")
+                                Button::new("sftp-bookmarks-btn")
                                     .compact()
-                                    .when(self.show_hidden, |b| b.primary())
-                                    .when(!self.show_hidden, |b| b.ghost())
-                                    .label(if self.show_hidden { "Dotfiles ON" } else { "Dotfiles" })
+                                    .when(self.show_bookmarks, |b| b.primary())
+                                    .when(!self.show_bookmarks, |b| b.ghost())
+                                    .icon(IconName::Bookmark)
+                                    .label("Bookmarks")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_hidden = !this.show_hidden;
+                                        this.show_bookmarks = !this.show_bookmarks;
                                         cx.notify();
                                     })),
                             )
-                            .child(div().w(px(140.)).child(Input::new(&self.filter_input)))
                             .when(self.in_flight_ops > 0, |el| {
                                 el.child(div().text_xs().text_color(cx.theme().warning).child("Working..."))
                             }),
@@ -655,37 +704,90 @@ impl Render for SftpView {
                             .when_some(status_msg, |el, msg| {
                                 el.child(div().text_xs().text_color(cx.theme().info).child(msg))
                             })
-                            .child(div().w(px(140.)).child(Input::new(&self.mkdir_input)))
-                            .child(
-                                Button::new("sftp-mkdir-right")
-                                    .compact()
-                                    .secondary()
-                                    .label("+ Dir")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.mkdir_side(PaneSide::Right, window, cx);
-                                    })),
-                            )
-                            .child(div().w(px(72.)).child(Input::new(&self.chmod_input)))
-                            .child(
-                                Button::new("sftp-chmod-btn")
-                                    .compact()
-                                    .secondary()
-                                    .label("chmod")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.chmod_selected(PaneSide::Right, window, cx);
-                                    })),
-                            )
+                            .child(div().w(px(160.)).child(Input::new(&self.filter_input)))
                             .child(
                                 Button::new("sftp-refresh")
                                     .compact()
                                     .ghost()
                                     .icon(IconName::RefreshCw)
+                                    .tooltip("Refresh both panes")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.refresh_both(window, cx);
                                     })),
                             ),
                     ),
             )
+            .when(self.show_mkdir_bar, |el| {
+                el.child(
+                    h_flex()
+                        .px_3()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .bg(cx.theme().popover)
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(div().text_xs().font_semibold().child("New Remote Folder:"))
+                        .child(div().w(px(220.)).child(Input::new(&self.mkdir_input)))
+                        .child(
+                            Button::new("sftp-mkdir-right")
+                                .compact()
+                                .primary()
+                                .icon(IconName::FolderPlus)
+                                .label("Create")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.mkdir_side(PaneSide::Right, window, cx);
+                                    this.show_mkdir_bar = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("sftp-mkdir-close")
+                                .compact()
+                                .ghost()
+                                .icon(IconName::X)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_mkdir_bar = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when(self.show_chmod_bar, |el| {
+                el.child(
+                    h_flex()
+                        .px_3()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .bg(cx.theme().popover)
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(div().text_xs().font_semibold().child("Permissions (octal):"))
+                        .child(div().w(px(90.)).child(Input::new(&self.chmod_input)))
+                        .child(
+                            Button::new("sftp-chmod-btn")
+                                .compact()
+                                .primary()
+                                .label("Apply chmod")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.chmod_selected(PaneSide::Right, window, cx);
+                                    this.show_chmod_bar = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("sftp-chmod-close")
+                                .compact()
+                                .ghost()
+                                .icon(IconName::X)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_chmod_bar = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .when(self.show_bookmarks, |el| {
                 el.child(
                     h_flex()
@@ -755,7 +857,8 @@ impl Render for SftpView {
                                         Button::new("left-home")
                                             .compact()
                                             .ghost()
-                                            .label("~")
+                                            .icon(IconName::House)
+                                            .tooltip("Home directory")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let home = dirs::home_dir()
                                                     .map(|p| p.to_string_lossy().to_string())
@@ -767,7 +870,8 @@ impl Render for SftpView {
                                         Button::new("left-up")
                                             .compact()
                                             .ghost()
-                                            .label("Up")
+                                            .icon(IconName::ArrowUp)
+                                            .tooltip("Parent directory")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let cur = target_path_string(&this.sftp_state.lock().unwrap().left_target);
                                                 this.navigate(PaneSide::Left, parent_path(&cur), window, cx);
@@ -863,6 +967,30 @@ impl Render for SftpView {
                                     })),
                             )
                             .child(
+                                Button::new("toggle-mkdir-bar")
+                                    .when(self.show_mkdir_bar, |b| b.primary())
+                                    .when(!self.show_mkdir_bar, |b| b.secondary())
+                                    .compact()
+                                    .icon(IconName::FolderPlus)
+                                    .tooltip("New Remote Folder")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_mkdir_bar = !this.show_mkdir_bar;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("toggle-chmod-bar")
+                                    .when(self.show_chmod_bar, |b| b.primary())
+                                    .when(!self.show_chmod_bar, |b| b.secondary())
+                                    .compact()
+                                    .icon(IconName::SlidersHorizontal)
+                                    .tooltip("Change Permissions (chmod)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_chmod_bar = !this.show_chmod_bar;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
                                 Button::new("edit-remote-selected")
                                     .secondary()
                                     .compact()
@@ -915,7 +1043,8 @@ impl Render for SftpView {
                                         Button::new("right-home")
                                             .compact()
                                             .ghost()
-                                            .label("~")
+                                            .icon(IconName::House)
+                                            .tooltip("Home directory")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.navigate(PaneSide::Right, ".".into(), window, cx);
                                             })),
@@ -924,7 +1053,8 @@ impl Render for SftpView {
                                         Button::new("right-up")
                                             .compact()
                                             .ghost()
-                                            .label("Up")
+                                            .icon(IconName::ArrowUp)
+                                            .tooltip("Parent directory")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let cur = target_path_string(&this.sftp_state.lock().unwrap().right_target);
                                                 this.navigate(PaneSide::Right, parent_path(&cur), window, cx);
@@ -1032,21 +1162,42 @@ fn render_transfer_row(
 
     h_flex()
         .px_2()
-        .py_1()
+        .py_1p5()
+        .gap_3()
         .justify_between()
         .items_center()
         .rounded_sm()
         .bg(cx.theme().background)
         .child(
-            div().text_xs().child(format!(
-                "{:?} {} -> {} · {}% ({}/s) [{:?}]",
-                t.direction,
-                t.source,
-                t.destination,
-                pct,
-                format_bytes(t.bytes_per_sec),
-                t.status
-            )),
+            v_flex()
+                .flex_1()
+                .gap_1()
+                .child(
+                    div().text_xs().child(format!(
+                        "{:?} {} -> {} · {}% ({}/s) [{:?}]",
+                        t.direction,
+                        t.source,
+                        t.destination,
+                        pct,
+                        format_bytes(t.bytes_per_sec),
+                        t.status
+                    )),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(cx.theme().secondary)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(pct as f32 / 100.0))
+                                .rounded_full()
+                                .bg(cx.theme().primary),
+                        ),
+                ),
         )
         .child(
             h_flex()
