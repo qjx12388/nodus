@@ -32,6 +32,7 @@ pub struct NodusRootView {
     workspace_views: HashMap<Uuid, Entity<WorkspaceView>>,
     sftp_views: HashMap<Uuid, Entity<SftpView>>,
     editor_views: HashMap<Uuid, Entity<RemoteEditorView>>,
+    was_palette_open: bool,
 }
 
 impl Focusable for NodusRootView {
@@ -141,6 +142,7 @@ impl NodusRootView {
             workspace_views: HashMap::new(),
             sftp_views: HashMap::new(),
             editor_views: HashMap::new(),
+            was_palette_open: false,
         }
     }
 
@@ -214,8 +216,12 @@ impl NodusRootView {
 
     fn handle_global_keydown(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = &ev.keystroke.modifiers;
-        let cmd_or_ctrl = m.platform || m.control;
-        if !cmd_or_ctrl {
+        let app_mod = if cfg!(target_os = "macos") {
+            m.platform && !m.control
+        } else {
+            m.platform || m.control
+        };
+        if !app_mod {
             return;
         }
         let key = ev.keystroke.key.as_str();
@@ -223,6 +229,14 @@ impl NodusRootView {
             let ds = self.desktop_state.lock().unwrap();
             ds.tabs.iter().find(|t| t.id == ds.active_tab_id).map(|t| t.kind.clone())
         };
+        if !cfg!(target_os = "macos")
+            && matches!(active_kind, Some(TabKind::Workspace { .. }))
+            && matches!(key, "k" | "t" | "w" | "l" | "d")
+            && !m.shift
+            && !m.platform
+        {
+            return;
+        }
 
         match key {
             "k" => {
@@ -232,8 +246,11 @@ impl NodusRootView {
                     ds.command_palette_open
                 };
                 if open {
-                    let fh = self.palette_view.read(cx).focus_handle(cx);
+                    self.was_palette_open = true;
+                    let fh = self.palette_view.read(cx).input_focus_handle(cx);
                     fh.focus(window, cx);
+                } else {
+                    self.was_palette_open = false;
                 }
                 cx.notify();
             }
@@ -334,13 +351,19 @@ impl NodusRootView {
 
 impl Render for NodusRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let unlocked = self.desktop_state.lock().unwrap().is_unlocked();
-        if !unlocked {
+        let show_lock = {
+            let ds = self.desktop_state.lock().unwrap();
+            !ds.is_unlocked() || ds.first_run_recovery_key.is_some()
+        };
+        if show_lock {
             return div().size_full().child(self.lock_view.clone()).into_any_element();
         }
 
         let (active_kind, palette_open, last_error, last_notice) = {
             let ds = self.desktop_state.lock().unwrap();
+            self.workspace_views.retain(|id, _| ds.workspaces.contains_key(id));
+            self.sftp_views.retain(|id, _| ds.sftp_tabs.contains_key(id));
+            self.editor_views.retain(|id, _| ds.editor_tabs.contains_key(id));
             let active_kind = ds
                 .tabs
                 .iter()
@@ -354,6 +377,11 @@ impl Render for NodusRootView {
                 ds.last_notice.clone(),
             )
         };
+        if palette_open && !self.was_palette_open {
+            let fh = self.palette_view.read(cx).input_focus_handle(cx);
+            fh.focus(window, cx);
+        }
+        self.was_palette_open = palette_open;
 
         let content = match active_kind {
             TabKind::Vaults => self.vault_view.clone().into_any_element(),
@@ -370,7 +398,8 @@ impl Render for NodusRootView {
                 .unwrap_or_else(|| div().child("Editor closed").into_any_element()),
         };
 
-        let top_bar = render_top_tabs_bar(&self.desktop_state, window, cx);
+        let on_refresh = self.make_refresh(cx);
+        let top_bar = render_top_tabs_bar(&self.desktop_state, on_refresh, window, cx);
 
         v_flex()
             .id("nodus-root")

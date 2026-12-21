@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _,
+    Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -25,7 +25,10 @@ pub struct LockScreenView {
     focus_handle: FocusHandle,
     mode: LockTab,
     enable_biometrics: bool,
+    bio_available: bool,
+    has_bio: bool,
     show_recovery_banner: Option<String>,
+    copied_recovery_key: bool,
     error_msg: Option<String>,
     password_input: Entity<InputState>,
     confirm_input: Entity<InputState>,
@@ -72,21 +75,41 @@ impl LockScreenView {
                 this.submit_primary(window, cx);
             }
         });
+        let sub_confirm = cx.subscribe_in(&confirm_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.submit_primary(window, cx);
+            }
+        });
+        let sub_rec_pw = cx.subscribe_in(&recovery_new_pw_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.submit_recovery(window, cx);
+            }
+        });
+
+        let bio_available = BiometricAuth::is_available();
+        let has_bio = state.lock().unwrap().has_biometric_enrollment();
 
         Self {
             state,
             on_unlocked,
             focus_handle,
             mode: LockTab::Unlock,
-            enable_biometrics: BiometricAuth::is_available(),
+            enable_biometrics: bio_available,
+            bio_available,
+            has_bio,
             show_recovery_banner: None,
+            copied_recovery_key: false,
             error_msg: None,
             password_input,
             confirm_input,
             recovery_key_input,
             recovery_new_pw_input,
-            _sub: vec![sub_pw],
+            _sub: vec![sub_pw, sub_confirm, sub_rec_pw],
         }
+    }
+
+    fn refresh_biometric_state(&mut self) {
+        self.has_bio = self.state.lock().unwrap().has_biometric_enrollment();
     }
 
     fn submit_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -117,7 +140,9 @@ impl LockScreenView {
             match res {
                 Ok(rk) => {
                     self.error_msg = None;
+                    self.refresh_biometric_state();
                     self.show_recovery_banner = Some(rk.to_formatted_string());
+                    self.copied_recovery_key = false;
                     self.password_input.update(cx, |s, cx| s.set_value("", window, cx));
                     self.confirm_input.update(cx, |s, cx| s.set_value("", window, cx));
                     cx.notify();
@@ -136,6 +161,7 @@ impl LockScreenView {
             match res {
                 Ok(()) => {
                     self.error_msg = None;
+                    self.refresh_biometric_state();
                     self.password_input.update(cx, |s, cx| s.set_value("", window, cx));
                     (self.on_unlocked)(window, cx);
                 }
@@ -173,6 +199,7 @@ impl LockScreenView {
         match res {
             Ok(()) => {
                 self.error_msg = None;
+                self.refresh_biometric_state();
                 self.mode = LockTab::Unlock;
                 self.recovery_key_input.update(cx, |s, cx| s.set_value("", window, cx));
                 self.recovery_new_pw_input.update(cx, |s, cx| s.set_value("", window, cx));
@@ -188,13 +215,14 @@ impl LockScreenView {
 
 impl Render for LockScreenView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (initialized, has_bio) = {
+        let (initialized, first_run_rk) = {
             let st = self.state.lock().unwrap();
-            (st.is_initialized(), st.has_biometric_enrollment())
+            (st.is_initialized(), st.first_run_recovery_key.clone())
         };
-        let bio_available = BiometricAuth::is_available();
+        let has_bio = self.has_bio;
+        let bio_available = self.bio_available;
 
-        if let Some(rk) = self.show_recovery_banner.clone() {
+        if let Some(rk) = self.show_recovery_banner.clone().or(first_run_rk) {
             let rk_copy = rk.clone();
             return div()
                 .size_full()
@@ -204,13 +232,14 @@ impl Render for LockScreenView {
                 .bg(cx.theme().background)
                 .child(
                     v_flex()
-                        .w(px(520.))
+                        .w(px(500.))
                         .p_6()
                         .gap_4()
-                        .rounded_lg()
+                        .rounded_xl()
                         .border_1()
                         .border_color(cx.theme().border)
                         .bg(cx.theme().sidebar)
+                        .shadow_lg()
                         .child(
                             h_flex()
                                 .gap_2()
@@ -249,13 +278,23 @@ impl Render for LockScreenView {
                                 .child(
                                     Button::new("copy-rk")
                                         .secondary()
-                                        .icon(IconName::Copy)
-                                        .label("Copy Recovery Key")
-                                        .on_click(move |_, _, cx| {
+                                        .icon(if self.copied_recovery_key {
+                                            IconName::Check
+                                        } else {
+                                            IconName::Copy
+                                        })
+                                        .label(if self.copied_recovery_key {
+                                            "Copied!"
+                                        } else {
+                                            "Copy Recovery Key"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 rk_copy.clone(),
                                             ));
-                                        }),
+                                            this.copied_recovery_key = true;
+                                            cx.notify();
+                                        })),
                                 )
                                 .child(
                                     Button::new("continue-rk")
@@ -263,6 +302,12 @@ impl Render for LockScreenView {
                                         .label("Enter Nodus Vault")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.show_recovery_banner = None;
+                                            this.copied_recovery_key = false;
+                                            {
+                                                let mut st = this.state.lock().unwrap();
+                                                st.first_run_recovery_key = None;
+                                                st.bump_ui_epoch();
+                                            }
                                             (this.on_unlocked)(window, cx);
                                         })),
                                 ),
@@ -283,10 +328,11 @@ impl Render for LockScreenView {
                     .w(px(440.))
                     .p_6()
                     .gap_4()
-                    .rounded_lg()
+                    .rounded_xl()
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().sidebar)
+                    .shadow_lg()
                     .child(
                         h_flex()
                             .gap_3()
@@ -354,25 +400,67 @@ impl Render for LockScreenView {
                         el.child(
                             v_flex()
                                 .gap_3()
-                                .child(Input::new(&self.password_input))
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Master Password"),
+                                        )
+                                        .child(Input::new(&self.password_input)),
+                                )
                                 .when(!initialized, |el2| {
-                                    el2.child(Input::new(&self.confirm_input))
+                                    el2.child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("Confirm Password"),
+                                            )
+                                            .child(Input::new(&self.confirm_input)),
+                                    )
                                 })
                                 .when(bio_available, |el2| {
                                     let checked = self.enable_biometrics;
                                     el2.child(
-                                        Button::new("bio-toggle")
-                                            .ghost()
-                                            .compact()
-                                            .label(if checked {
-                                                "[x] Enable Touch ID / Biometric unlock"
-                                            } else {
-                                                "[ ] Enable Touch ID / Biometric unlock"
-                                            })
+                                        h_flex()
+                                            .id("bio-toggle")
+                                            .px_2()
+                                            .py_1p5()
+                                            .gap_2()
+                                            .items_center()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(cx.theme().list_hover))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.enable_biometrics = !this.enable_biometrics;
                                                 cx.notify();
-                                            })),
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_color(if checked {
+                                                        cx.theme().primary
+                                                    } else {
+                                                        cx.theme().muted_foreground
+                                                    })
+                                                    .child(if checked {
+                                                        IconName::Check
+                                                    } else {
+                                                        IconName::Circle
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child("Enable Touch ID / Biometric unlock"),
+                                            ),
                                     )
                                 })
                                 .child(
@@ -409,8 +497,30 @@ impl Render for LockScreenView {
                         el.child(
                             v_flex()
                                 .gap_3()
-                                .child(Input::new(&self.recovery_key_input))
-                                .child(Input::new(&self.recovery_new_pw_input))
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Recovery Key"),
+                                        )
+                                        .child(Input::new(&self.recovery_key_input)),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("New Password"),
+                                        )
+                                        .child(Input::new(&self.recovery_new_pw_input)),
+                                )
                                 .child(
                                     Button::new("recover-submit")
                                         .primary()

@@ -42,6 +42,8 @@ pub fn apply_nodus_theme(term_theme: &TerminalTheme, cx: &mut App) {
     let delta: i16 = if term_theme.is_dark { 10 } else { -8 };
     let surface = shift_rgb(term_theme.background, delta);
     let surface_2 = shift_rgb(term_theme.background, delta * 2);
+    let surface_hover = shift_rgb(term_theme.background, if term_theme.is_dark { 24 } else { -18 });
+    let muted_fg = shift_rgb(term_theme.foreground, if term_theme.is_dark { -78 } else { 78 });
     let border = shift_rgb(term_theme.background, if term_theme.is_dark { 28 } else { -24 });
     let primary = if term_theme.id == "termius-dark" {
         0x00cc7a
@@ -72,8 +74,12 @@ pub fn apply_nodus_theme(term_theme: &TerminalTheme, cx: &mut App) {
             "primary.hover.background": u32_to_hex(shift_rgb(primary, 14)),
             "secondary.background": u32_to_hex(surface_2),
             "secondary.foreground": u32_to_hex(term_theme.foreground),
-            "accent.background": u32_to_hex(primary),
-            "accent.foreground": u32_to_hex(primary_fg),
+            "secondary.hover.background": u32_to_hex(surface_hover),
+            "muted.background": u32_to_hex(surface_2),
+            "muted.foreground": u32_to_hex(muted_fg),
+            "accent.background": u32_to_hex(surface_2),
+            "accent.foreground": u32_to_hex(term_theme.foreground),
+            "ring": u32_to_hex(primary),
             "border": u32_to_hex(border),
             "input.border": u32_to_hex(border),
             "sidebar.background": u32_to_hex(surface),

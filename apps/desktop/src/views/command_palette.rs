@@ -82,6 +82,10 @@ impl CommandPaletteView {
         }
     }
 
+    pub fn input_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.query_input.focus_handle(cx)
+    }
+
     fn collect_items(&self, query: &str) -> Vec<PaletteItem> {
         let trimmed = query.trim();
         let q = trimmed.to_lowercase();
@@ -263,6 +267,7 @@ impl CommandPaletteView {
                     let vtid = st.vaults_tab_id();
                     st.select_tab(vtid);
                     st.vault_section = sec;
+                    st.bump_ui_epoch();
                 }
             }
         }
@@ -296,18 +301,24 @@ impl Render for CommandPaletteView {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 match ev.keystroke.key.as_str() {
                     "escape" => {
+                        cx.stop_propagation();
                         this.state.lock().unwrap().command_palette_open = false;
                         (this.on_close_refresh)(window, cx);
                     }
                     "down" => {
+                        cx.stop_propagation();
                         this.selected_idx = this.selected_idx.saturating_add(1);
                         cx.notify();
                     }
                     "up" => {
+                        cx.stop_propagation();
                         this.selected_idx = this.selected_idx.saturating_sub(1);
                         cx.notify();
                     }
-                    "enter" => {
+                    "enter"
+                        if !this.query_input.focus_handle(cx).is_focused(window) =>
+                    {
+                        cx.stop_propagation();
                         this.activate_selected(window, cx);
                     }
                     _ => {}
@@ -320,13 +331,13 @@ impl Render for CommandPaletteView {
             .child(
                 v_flex()
                     .id("command-palette-card")
-                    .w(px(620.))
+                    .w(px(600.))
                     .max_h(px(460.))
-                    .rounded_lg()
+                    .rounded_xl()
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().popover)
-                    .shadow_lg()
+                    .shadow_2xl()
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         h_flex()
@@ -336,7 +347,19 @@ impl Render for CommandPaletteView {
                             .border_b_1()
                             .border_color(cx.theme().border)
                             .child(IconName::Search)
-                            .child(div().flex_1().child(Input::new(&self.query_input))),
+                            .child(div().flex_1().child(Input::new(&self.query_input)))
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(cx.theme().secondary)
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("ESC"),
+                            ),
                     )
                     .child(
                         v_flex()
@@ -345,6 +368,17 @@ impl Render for CommandPaletteView {
                             .gap_1()
                             .max_h(px(390.))
                             .overflow_y_scroll()
+                            .when(items.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .py_6()
+                                        .flex()
+                                        .justify_center()
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("No matching hosts or commands"),
+                                )
+                            })
                             .children(items.into_iter().enumerate().map(|(idx, item)| {
                                 let selected = idx == self.selected_idx;
                                 let action = item.action.clone();
@@ -353,11 +387,19 @@ impl Render for CommandPaletteView {
                                     .px_3()
                                     .py_2()
                                     .rounded_md()
+                                    .border_1()
                                     .justify_between()
                                     .items_center()
                                     .cursor_pointer()
-                                    .when(selected, |el| el.bg(cx.theme().accent).text_color(cx.theme().accent_foreground))
-                                    .when(!selected, |el| el.hover(|s| s.bg(cx.theme().list_hover)))
+                                    .when(selected, |el| {
+                                        el.bg(cx.theme().primary.opacity(0.14))
+                                            .border_color(cx.theme().primary.opacity(0.45))
+                                            .text_color(cx.theme().foreground)
+                                    })
+                                    .when(!selected, |el| {
+                                        el.border_color(gpui::transparent_black())
+                                            .hover(|s| s.bg(cx.theme().list_hover))
+                                    })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.execute_action(action.clone(), window, cx);
                                     }))
