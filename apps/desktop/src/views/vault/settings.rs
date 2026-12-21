@@ -33,17 +33,47 @@ pub fn render_settings_panel(
         .size_full()
         .gap_4()
         .overflow_y_scroll()
-        .child(div().text_lg().font_bold().child("Appearance, Import/Export, Backups & Sync"))
+        .child(
+            v_flex()
+                .gap_0p5()
+                .child(div().text_xl().font_bold().child("Settings"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Appearance, font sizing, SSH config import/export, backups & AI endpoints"),
+                ),
+        )
         // 26+ Themes Picker
         .child(
             v_flex()
-                .p_3()
-                .gap_2()
-                .rounded_md()
+                .p_4()
+                .gap_3()
+                .rounded_lg()
                 .border_1()
                 .border_color(cx.theme().border)
                 .bg(cx.theme().sidebar)
-                .child(div().text_xs().font_bold().child(format!("TERMINAL & UI THEMES ({} available)", themes.len())))
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(div().text_xs().font_bold().child(format!("TERMINAL & UI THEMES ({} available)", themes.len())))
+                        .child(
+                            Button::new("toggle-theme-json")
+                                .ghost()
+                                .compact()
+                                .icon(if view.show_theme_json {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .label("Import / Export Theme JSON")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_theme_json = !this.show_theme_json;
+                                    cx.notify();
+                                })),
+                        ),
+                )
                 .child(
                     h_flex()
                         .gap_1p5()
@@ -80,69 +110,71 @@ pub fn render_settings_panel(
                                 )
                         })),
                 )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(div().flex_1().h(px(64.)).child(Textarea::new(&view.custom_theme_json)))
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(
-                                    Button::new("import-theme-json")
-                                        .secondary()
-                                        .compact()
-                                        .label("Import JSON")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            let raw = this.custom_theme_json.read(cx).value().to_string();
-                                            let theme_opt = {
-                                                let mut ds = this.desktop_state.lock().unwrap();
-                                                match ds.import_custom_theme_json(&raw) {
-                                                    Ok(t) => {
-                                                        ds.last_notice = Some(format!("Imported theme '{}'", t.name));
-                                                        Some(t)
+                .when(view.show_theme_json, |el| {
+                    el.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_1().h(px(64.)).child(Textarea::new(&view.custom_theme_json)))
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("import-theme-json")
+                                            .secondary()
+                                            .compact()
+                                            .label("Import JSON")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let raw = this.custom_theme_json.read(cx).value().to_string();
+                                                let theme_opt = {
+                                                    let mut ds = this.desktop_state.lock().unwrap();
+                                                    match ds.import_custom_theme_json(&raw) {
+                                                        Ok(t) => {
+                                                            ds.last_notice = Some(format!("Imported theme '{}'", t.name));
+                                                            Some(t)
+                                                        }
+                                                        Err(e) => {
+                                                            ds.last_error = Some(e.to_string());
+                                                            None
+                                                        }
                                                     }
-                                                    Err(e) => {
-                                                        ds.last_error = Some(e.to_string());
-                                                        None
-                                                    }
+                                                };
+                                                if let Some(t) = theme_opt {
+                                                    apply_nodus_theme(&t, cx);
+                                                    this.custom_theme_json.update(cx, |i, cx| i.set_value("", window, cx));
                                                 }
-                                            };
-                                            if let Some(t) = theme_opt {
-                                                apply_nodus_theme(&t, cx);
-                                                this.custom_theme_json.update(cx, |i, cx| i.set_value("", window, cx));
-                                            }
-                                            (this.on_refresh)(window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("export-theme-json")
-                                        .ghost()
-                                        .compact()
-                                        .label("Copy Current JSON")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            let json = this
-                                                .desktop_state
-                                                .lock()
-                                                .unwrap()
-                                                .current_theme()
-                                                .to_json()
-                                                .unwrap_or_default();
-                                            cx.write_to_clipboard(ClipboardItem::new_string(json));
-                                            this.desktop_state.lock().unwrap().last_notice = Some("Copied current theme JSON".into());
-                                            (this.on_refresh)(window, cx);
-                                        })),
-                                ),
-                        ),
-                ),
+                                                (this.on_refresh)(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("export-theme-json")
+                                            .ghost()
+                                            .compact()
+                                            .label("Copy Current JSON")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let json = this
+                                                    .desktop_state
+                                                    .lock()
+                                                    .unwrap()
+                                                    .current_theme()
+                                                    .to_json()
+                                                    .unwrap_or_default();
+                                                cx.write_to_clipboard(ClipboardItem::new_string(json));
+                                                this.desktop_state.lock().unwrap().last_notice = Some("Copied current theme JSON".into());
+                                                (this.on_refresh)(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                }),
         )
         // Font & Auto-lock Preferences
         .child(
             h_flex()
-                .p_3()
+                .p_4()
                 .gap_3()
                 .items_center()
-                .rounded_md()
+                .rounded_lg()
                 .border_1()
                 .border_color(cx.theme().border)
                 .bg(cx.theme().sidebar)
@@ -193,9 +225,9 @@ pub fn render_settings_panel(
         // Bidirectional ~/.ssh/config import/export
         .child(
             v_flex()
-                .p_3()
+                .p_4()
                 .gap_2()
-                .rounded_md()
+                .rounded_lg()
                 .border_1()
                 .border_color(cx.theme().border)
                 .bg(cx.theme().sidebar)
@@ -257,9 +289,9 @@ pub fn render_settings_panel(
         // Encrypted .nodusvault Backup Export/Import
         .child(
             v_flex()
-                .p_3()
+                .p_4()
                 .gap_2()
-                .rounded_md()
+                .rounded_lg()
                 .border_1()
                 .border_color(cx.theme().border)
                 .bg(cx.theme().sidebar)
@@ -267,8 +299,21 @@ pub fn render_settings_panel(
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().flex_1().child(Input::new(&view.backup_path_input)))
-                        .child(div().w(px(190.)).child(Input::new(&view.backup_pass_input)))
+                        .items_end()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1()
+                                .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("Backup Path"))
+                                .child(Input::new(&view.backup_path_input)),
+                        )
+                        .child(
+                            v_flex()
+                                .w(px(190.))
+                                .gap_1()
+                                .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("Password"))
+                                .child(Input::new(&view.backup_pass_input)),
+                        )
                         .child(
                             Button::new("export-backup-btn")
                                 .primary()
@@ -315,9 +360,9 @@ pub fn render_settings_panel(
         // Sync Server & BYOK AI Endpoint Config
         .child(
             v_flex()
-                .p_3()
+                .p_4()
                 .gap_2()
-                .rounded_md()
+                .rounded_lg()
                 .border_1()
                 .border_color(cx.theme().border)
                 .bg(cx.theme().sidebar)
@@ -325,9 +370,35 @@ pub fn render_settings_panel(
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().flex_1().child(Input::new(&view.sync_url_input)))
-                        .child(div().flex_1().child(Input::new(&view.ai_endpoint_input)))
-                        .child(div().w(px(160.)).child(Input::new(&view.ai_model_input)))
+                        .items_end()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1()
+                                .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("Sync Server URL"))
+                                .child(Input::new(&view.sync_url_input)),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1()
+                                .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("AI Endpoint"))
+                                .child(Input::new(&view.ai_endpoint_input)),
+                        )
+                        .child(
+                            v_flex()
+                                .w(px(160.))
+                                .gap_1()
+                                .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("Model"))
+                                .child(Input::new(&view.ai_model_input)),
+                        )
+                        .child(
+                            v_flex()
+                                .w(px(190.))
+                                .gap_1()
+                                .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("API Key"))
+                                .child(Input::new(&view.ai_api_key_input)),
+                        )
                         .child(
                             Button::new("save-endpoints-btn")
                                 .primary()
@@ -337,13 +408,21 @@ pub fn render_settings_panel(
                                     let su = this.sync_url_input.read(cx).value().trim().to_string();
                                     let ai_ep = this.ai_endpoint_input.read(cx).value().trim().to_string();
                                     let ai_m = this.ai_model_input.read(cx).value().trim().to_string();
-                                    let mut ds = this.desktop_state.lock().unwrap();
-                                    ds.prefs.sync_server_url = su;
-                                    ds.prefs.ai_endpoint = ai_ep;
-                                    ds.prefs.ai_model = ai_m;
-                                    let _ = save_preferences(&ds.paths, &ds.prefs);
-                                    ds.last_notice = Some("Saved Sync & AI settings".into());
-                                    drop(ds);
+                                    let ai_key = this.ai_api_key_input.read(cx).value().trim().to_string();
+                                    {
+                                        let mut ds = this.desktop_state.lock().unwrap();
+                                        ds.prefs.sync_server_url = su;
+                                        ds.prefs.ai_endpoint = ai_ep;
+                                        ds.prefs.ai_model = ai_m;
+                                        if !ai_key.is_empty() {
+                                            let _ = ds.secret_store.set_secret("nodus.ai.api_key", ai_key.as_bytes());
+                                        }
+                                        let _ = save_preferences(&ds.paths, &ds.prefs);
+                                        ds.last_notice = Some("Saved Sync & AI settings".into());
+                                    }
+                                    if !ai_key.is_empty() {
+                                        this.ai_api_key_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                    }
                                     (this.on_refresh)(window, cx);
                                 })),
                         ),

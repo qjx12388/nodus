@@ -38,66 +38,142 @@ pub fn render_snippets_panel(
         .size_full()
         .gap_4()
         .overflow_y_scroll()
-        .child(div().text_lg().font_bold().child("Snippets, Variables & Multi-Host Execution"))
-        // Create snippet box
         .child(
-            v_flex()
-                .p_3()
-                .gap_2()
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().sidebar)
-                .child(div().text_xs().font_bold().child("NEW SNIPPET (SUPPORTS {{var:default}} TEMPLATES)"))
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_3()
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .child(div().w(px(200.)).child(Input::new(&view.new_snip_name)))
-                        .child(div().flex_1().child(Input::new(&view.new_snip_desc)))
+                    v_flex()
+                        .gap_0p5()
+                        .child(div().text_xl().font_bold().child("Snippets"))
                         .child(
-                            Button::new("add-snip-btn")
-                                .primary()
-                                .compact()
-                                .icon(IconName::Plus)
-                                .label("Save Snippet")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let name = this.new_snip_name.read(cx).value().trim().to_string();
-                                    let desc = this.new_snip_desc.read(cx).value().trim().to_string();
-                                    let script = this.new_snip_script.read(cx).value().to_string();
-                                    if name.is_empty() || script.trim().is_empty() {
-                                        return;
-                                    }
-                                    {
-                                        let ds = this.desktop_state.lock().unwrap();
-                                        if let Some(store) = ds.store.lock().unwrap().as_mut()
-                                            && let Ok(hlc) = store.next_hlc()
-                                        {
-                                            let snip = Snippet {
-                                                id: Uuid::now_v7(),
-                                                vault_id: vid,
-                                                package_id: None,
-                                                name,
-                                                description: desc,
-                                                script,
-                                                tags: vec![],
-                                                updated_hlc: hlc,
-                                                deleted: false,
-                                            };
-                                            let sid = snip.id;
-                                            let _ = store.put_entity(VaultEntity::Snippet(snip));
-                                            this.selected_snippet_id = Some(sid);
-                                        }
-                                    }
-                                    this.new_snip_name.update(cx, |i, cx| i.set_value("", window, cx));
-                                    this.new_snip_desc.update(cx, |i, cx| i.set_value("", window, cx));
-                                    this.new_snip_script.update(cx, |i, cx| i.set_value("", window, cx));
-                                    cx.notify();
-                                })),
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Reusable command templates with variables and multi-host execution"),
                         ),
                 )
-                .child(div().h(px(72.)).child(Textarea::new(&view.new_snip_script))),
+                .child(
+                    Button::new("toggle-snippet-form")
+                        .compact()
+                        .primary()
+                        .icon(IconName::Plus)
+                        .label("New Snippet")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_snippet_form = !this.show_snippet_form;
+                            cx.notify();
+                        })),
+                ),
         )
-        .child(
+        // Collapsible create snippet box
+        .when(view.show_snippet_form, |el| {
+            el.child(
+                v_flex()
+                    .p_4()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().primary.opacity(0.45))
+                    .bg(cx.theme().sidebar)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().font_bold().child("NEW SNIPPET (SUPPORTS {{var:default}} TEMPLATES)"))
+                            .child(
+                                Button::new("close-snippet-form")
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::X)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_snippet_form = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().w(px(200.)).child(Input::new(&view.new_snip_name)))
+                            .child(div().flex_1().child(Input::new(&view.new_snip_desc)))
+                            .child(
+                                Button::new("add-snip-btn")
+                                    .primary()
+                                    .compact()
+                                    .icon(IconName::Plus)
+                                    .label("Save Snippet")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let name = this.new_snip_name.read(cx).value().trim().to_string();
+                                        let desc = this.new_snip_desc.read(cx).value().trim().to_string();
+                                        let script = this.new_snip_script.read(cx).value().to_string();
+                                        if name.is_empty() || script.trim().is_empty() {
+                                            return;
+                                        }
+                                        {
+                                            let ds = this.desktop_state.lock().unwrap();
+                                            if let Some(store) = ds.store.lock().unwrap().as_mut()
+                                                && let Ok(hlc) = store.next_hlc()
+                                            {
+                                                let snip = Snippet {
+                                                    id: Uuid::now_v7(),
+                                                    vault_id: vid,
+                                                    package_id: None,
+                                                    name,
+                                                    description: desc,
+                                                    script,
+                                                    tags: vec![],
+                                                    updated_hlc: hlc,
+                                                    deleted: false,
+                                                };
+                                                let sid = snip.id;
+                                                let _ = store.put_entity(VaultEntity::Snippet(snip));
+                                                this.selected_snippet_id = Some(sid);
+                                            }
+                                        }
+                                        this.new_snip_name.update(cx, |i, cx| i.set_value("", window, cx));
+                                        this.new_snip_desc.update(cx, |i, cx| i.set_value("", window, cx));
+                                        this.new_snip_script.update(cx, |i, cx| i.set_value("", window, cx));
+                                        this.show_snippet_form = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().h(px(72.)).child(Textarea::new(&view.new_snip_script))),
+            )
+        })
+        .when(snippets.is_empty() && !view.show_snippet_form, |el| {
+            el.child(
+                v_flex()
+                    .p_8()
+                    .gap_2()
+                    .items_center()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().sidebar)
+                    .child(div().text_sm().font_semibold().child("No snippets yet"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Save reusable shell commands with {{var:default}} templates to run across hosts."),
+                    )
+                    .child(
+                        Button::new("empty-new-snippet")
+                            .primary()
+                            .compact()
+                            .icon(IconName::Plus)
+                            .label("New Snippet")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_snippet_form = true;
+                                cx.notify();
+                            })),
+                    ),
+            )
+        })
+        .when(!snippets.is_empty(), |el| {
+            el.child(
             h_flex()
                 .flex_1()
                 .gap_3()
@@ -278,6 +354,7 @@ pub fn render_snippets_panel(
                             }),
                     )
                 }),
-        )
+            )
+        })
         .into_any_element()
 }

@@ -40,120 +40,208 @@ pub fn render_tunnels_panel(
         .size_full()
         .gap_4()
         .overflow_y_scroll()
-        .child(div().text_lg().font_bold().child("Port Forwarding & SSH Tunnels"))
-        // Tunnel creation card
         .child(
-            v_flex()
-                .p_3()
-                .gap_2()
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().sidebar)
-                .child(div().text_xs().font_bold().child("CREATE PORT FORWARDING RULE"))
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_3()
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(div().w(px(180.)).child(Input::new(&view.new_tunnel_label)))
+                    v_flex()
+                        .gap_0p5()
+                        .child(div().text_xl().font_bold().child("Port Forwarding"))
                         .child(
-                            Button::new("tunnel-kind-cycle")
-                                .secondary()
-                                .compact()
-                                .label(match view.new_tunnel_kind {
-                                    PortForwardKind::Local => "Local (-L)",
-                                    PortForwardKind::Remote => "Remote (-R)",
-                                    PortForwardKind::DynamicSocks => "Dynamic SOCKS5 (-D)",
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.new_tunnel_kind = match this.new_tunnel_kind {
-                                        PortForwardKind::Local => PortForwardKind::Remote,
-                                        PortForwardKind::Remote => PortForwardKind::DynamicSocks,
-                                        PortForwardKind::DynamicSocks => PortForwardKind::Local,
-                                    };
-                                    cx.notify();
-                                })),
-                        )
-                        .child(div().w(px(80.)).child(Input::new(&view.new_tunnel_bind_port)))
-                        .when(view.new_tunnel_kind != PortForwardKind::DynamicSocks, |el| {
-                            el.child(div().w(px(140.)).child(Input::new(&view.new_tunnel_target_host)))
-                                .child(div().w(px(80.)).child(Input::new(&view.new_tunnel_target_port)))
-                        })
-                        .when_some(selected_host.clone(), |el, sh| {
-                            let hid = sh.id;
-                            el.child(
-                                Button::new("add-tunnel-btn")
-                                    .primary()
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Manage local, remote & dynamic SOCKS5 SSH tunnels"),
+                        ),
+                )
+                .child(
+                    Button::new("toggle-tunnel-form")
+                        .compact()
+                        .primary()
+                        .icon(IconName::Plus)
+                        .label("New Tunnel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_tunnel_form = !this.show_tunnel_form;
+                            cx.notify();
+                        })),
+                ),
+        )
+        // Collapsible tunnel creation card
+        .when(view.show_tunnel_form, |el| {
+            el.child(
+                v_flex()
+                    .p_4()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().primary.opacity(0.45))
+                    .bg(cx.theme().sidebar)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().font_bold().child("CREATE PORT FORWARDING RULE"))
+                            .child(
+                                Button::new("close-tunnel-form")
+                                    .ghost()
                                     .compact()
-                                    .icon(IconName::Plus)
-                                    .label("Add Rule")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let label = this.new_tunnel_label.read(cx).value().trim().to_string();
-                                        if label.is_empty() {
-                                            return;
-                                        }
-                                        let bind_port: u16 = this.new_tunnel_bind_port.read(cx).value().trim().parse().unwrap_or(15432);
-                                        let target_host = this.new_tunnel_target_host.read(cx).value().trim().to_string();
-                                        let target_port: u16 = this.new_tunnel_target_port.read(cx).value().trim().parse().unwrap_or(5432);
-                                        let kind = this.new_tunnel_kind;
-                                        {
-                                            let ds = this.desktop_state.lock().unwrap();
-                                            if let Some(store) = ds.store.lock().unwrap().as_mut()
-                                                && let Ok(hlc) = store.next_hlc()
-                                            {
-                                                let rule = PortForwardRule {
-                                                    id: Uuid::now_v7(),
-                                                    vault_id: vid,
-                                                    label,
-                                                    kind,
-                                                    host_id: hid,
-                                                    bind_address: "127.0.0.1".into(),
-                                                    bind_port,
-                                                    target_host: if kind == PortForwardKind::DynamicSocks {
-                                                        "0.0.0.0".into()
-                                                    } else {
-                                                        target_host
-                                                    },
-                                                    target_port: if kind == PortForwardKind::DynamicSocks {
-                                                        0
-                                                    } else {
-                                                        target_port
-                                                    },
-                                                    auto_start: false,
-                                                    tags: vec![],
-                                                    updated_hlc: hlc,
-                                                    deleted: false,
-                                                };
-                                                let _ = store.put_entity(VaultEntity::PortForward(rule));
-                                            }
-                                        }
-                                        this.new_tunnel_label.update(cx, |i, cx| i.set_value("", window, cx));
+                                    .icon(IconName::X)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_tunnel_form = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(ssh_hosts.is_empty(), |el2| {
+                        el2.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Add an SSH host first before creating a port forwarding rule."),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(div().w(px(180.)).child(Input::new(&view.new_tunnel_label)))
+                            .child(
+                                Button::new("tunnel-kind-cycle")
+                                    .secondary()
+                                    .compact()
+                                    .label(match view.new_tunnel_kind {
+                                        PortForwardKind::Local => "Local (-L)",
+                                        PortForwardKind::Remote => "Remote (-R)",
+                                        PortForwardKind::DynamicSocks => "Dynamic SOCKS5 (-D)",
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.new_tunnel_kind = match this.new_tunnel_kind {
+                                            PortForwardKind::Local => PortForwardKind::Remote,
+                                            PortForwardKind::Remote => PortForwardKind::DynamicSocks,
+                                            PortForwardKind::DynamicSocks => PortForwardKind::Local,
+                                        };
                                         cx.notify();
                                     })),
                             )
-                        }),
-                )
-                .when(!ssh_hosts.is_empty(), |el| {
-                    el.child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Via SSH Host:"))
-                            .children(ssh_hosts.iter().take(6).map(|h| {
-                                let hid = h.id;
-                                let sel = selected_host.as_ref().is_some_and(|s| s.id == hid);
-                                Button::new(("thost-pick", hid.as_u128() as u64))
-                                    .compact()
-                                    .when(sel, |b| b.primary())
-                                    .when(!sel, |b| b.ghost())
-                                    .label(h.label.clone())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.new_tunnel_host_id = Some(hid);
-                                        cx.notify();
-                                    }))
-                            })),
+                            .child(div().w(px(80.)).child(Input::new(&view.new_tunnel_bind_port)))
+                            .when(view.new_tunnel_kind != PortForwardKind::DynamicSocks, |el2| {
+                                el2.child(div().w(px(140.)).child(Input::new(&view.new_tunnel_target_host)))
+                                    .child(div().w(px(80.)).child(Input::new(&view.new_tunnel_target_port)))
+                            })
+                            .when_some(selected_host.clone(), |el2, sh| {
+                                let hid = sh.id;
+                                el2.child(
+                                    Button::new("add-tunnel-btn")
+                                        .primary()
+                                        .compact()
+                                        .icon(IconName::Plus)
+                                        .label("Add Rule")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let label = this.new_tunnel_label.read(cx).value().trim().to_string();
+                                            if label.is_empty() {
+                                                return;
+                                            }
+                                            let bind_port: u16 = this.new_tunnel_bind_port.read(cx).value().trim().parse().unwrap_or(15432);
+                                            let target_host = this.new_tunnel_target_host.read(cx).value().trim().to_string();
+                                            let target_port: u16 = this.new_tunnel_target_port.read(cx).value().trim().parse().unwrap_or(5432);
+                                            let kind = this.new_tunnel_kind;
+                                            {
+                                                let ds = this.desktop_state.lock().unwrap();
+                                                if let Some(store) = ds.store.lock().unwrap().as_mut()
+                                                    && let Ok(hlc) = store.next_hlc()
+                                                {
+                                                    let rule = PortForwardRule {
+                                                        id: Uuid::now_v7(),
+                                                        vault_id: vid,
+                                                        label,
+                                                        kind,
+                                                        host_id: hid,
+                                                        bind_address: "127.0.0.1".into(),
+                                                        bind_port,
+                                                        target_host: if kind == PortForwardKind::DynamicSocks {
+                                                            "0.0.0.0".into()
+                                                        } else {
+                                                            target_host
+                                                        },
+                                                        target_port: if kind == PortForwardKind::DynamicSocks {
+                                                            0
+                                                        } else {
+                                                            target_port
+                                                        },
+                                                        auto_start: false,
+                                                        tags: vec![],
+                                                        updated_hlc: hlc,
+                                                        deleted: false,
+                                                    };
+                                                    let _ = store.put_entity(VaultEntity::PortForward(rule));
+                                                }
+                                            }
+                                            this.new_tunnel_label.update(cx, |i, cx| i.set_value("", window, cx));
+                                            this.show_tunnel_form = false;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
-                }),
-        )
+                    .when(!ssh_hosts.is_empty(), |el2| {
+                        el2.child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Via SSH Host:"))
+                                .children(ssh_hosts.iter().take(6).map(|h| {
+                                    let hid = h.id;
+                                    let sel = selected_host.as_ref().is_some_and(|s| s.id == hid);
+                                    Button::new(("thost-pick", hid.as_u128() as u64))
+                                        .compact()
+                                        .when(sel, |b| b.primary())
+                                        .when(!sel, |b| b.ghost())
+                                        .label(h.label.clone())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.new_tunnel_host_id = Some(hid);
+                                            cx.notify();
+                                        }))
+                                })),
+                        )
+                    }),
+            )
+        })
+        .when(tunnels.is_empty() && !view.show_tunnel_form, |el| {
+            el.child(
+                v_flex()
+                    .p_8()
+                    .gap_2()
+                    .items_center()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().sidebar)
+                    .child(div().text_sm().font_semibold().child("No port forwarding rules yet"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if ssh_hosts.is_empty() {
+                                "Add an SSH host in Hosts first, then create a tunnel rule."
+                            } else {
+                                "Forward local ports, remote ports, or run a dynamic SOCKS5 proxy over SSH."
+                            }),
+                    )
+                    .child(
+                        Button::new("empty-new-tunnel")
+                            .primary()
+                            .compact()
+                            .icon(IconName::Plus)
+                            .label("New Tunnel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_tunnel_form = true;
+                                cx.notify();
+                            })),
+                    ),
+            )
+        })
         // Visual topology cards
         .child(
             v_flex()

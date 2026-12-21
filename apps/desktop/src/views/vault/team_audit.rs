@@ -46,13 +46,23 @@ pub fn render_team_audit_panel(
         .size_full()
         .gap_4()
         .overflow_y_scroll()
-        .child(div().text_lg().font_bold().child("Self-Hosted E2EE Sync, Teams, RBAC & Audit Log"))
+        .child(
+            v_flex()
+                .gap_0p5()
+                .child(div().text_xl().font_bold().child("Team & Audit"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Self-hosted E2EE sync account, team RBAC grants & tamper-evident audit log"),
+                ),
+        )
         // Account & Delta Sync
         .child(
             v_flex()
-                .p_3()
+                .p_4()
                 .gap_2()
-                .rounded_md()
+                .rounded_lg()
                 .border_1()
                 .border_color(cx.theme().border)
                 .bg(cx.theme().sidebar)
@@ -70,9 +80,11 @@ pub fn render_team_audit_panel(
                                     .icon(IconName::Cloud)
                                     .label("Sync Vaults Now")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        let res = this.desktop_state.lock().unwrap().sync_now();
-                                        if let Err(e) = res {
-                                            this.desktop_state.lock().unwrap().last_error = Some(e.to_string());
+                                        {
+                                            let mut ds = this.desktop_state.lock().unwrap();
+                                            if let Err(e) = ds.sync_now() {
+                                                ds.last_error = Some(e.to_string());
+                                            }
                                         }
                                         (this.on_refresh)(window, cx);
                                     })),
@@ -83,8 +95,11 @@ pub fn render_team_audit_panel(
                                     .secondary()
                                     .label("Enroll 2FA")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Err(e) = this.desktop_state.lock().unwrap().sync_enroll_totp() {
-                                            this.desktop_state.lock().unwrap().last_error = Some(e.to_string());
+                                        {
+                                            let mut ds = this.desktop_state.lock().unwrap();
+                                            if let Err(e) = ds.sync_enroll_totp() {
+                                                ds.last_error = Some(e.to_string());
+                                            }
                                         }
                                         (this.on_refresh)(window, cx);
                                     })),
@@ -110,8 +125,11 @@ pub fn render_team_audit_panel(
                                             .label("Verify 2FA")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let code = this.sync_totp_input.read(cx).value().to_string();
-                                                if let Err(e) = this.desktop_state.lock().unwrap().sync_verify_totp(&code) {
-                                                    this.desktop_state.lock().unwrap().last_error = Some(e.to_string());
+                                                {
+                                                    let mut ds = this.desktop_state.lock().unwrap();
+                                                    if let Err(e) = ds.sync_verify_totp(&code) {
+                                                        ds.last_error = Some(e.to_string());
+                                                    }
                                                 }
                                                 (this.on_refresh)(window, cx);
                                             })),
@@ -122,10 +140,35 @@ pub fn render_team_audit_panel(
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().flex_1().child(Input::new(&view.sync_url_input).small()))
-                        .child(div().flex_1().child(Input::new(&view.sync_email_input).small()))
-                        .child(div().flex_1().child(Input::new(&view.sync_password_input).small()))
-                        .child(div().w_24().child(Input::new(&view.sync_totp_input).small()))
+                        .items_end()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1()
+                                .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("Server URL"))
+                                .child(Input::new(&view.sync_url_input).small()),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1()
+                                .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("Email"))
+                                .child(Input::new(&view.sync_email_input).small()),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1()
+                                .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("Password"))
+                                .child(Input::new(&view.sync_password_input).small()),
+                        )
+                        .child(
+                            v_flex()
+                                .w_24()
+                                .gap_1()
+                                .child(div().text_xs().font_medium().text_color(cx.theme().muted_foreground).child("2FA"))
+                                .child(Input::new(&view.sync_totp_input).small()),
+                        )
                         .child(
                             Button::new("ta-login")
                                 .compact()
@@ -139,8 +182,11 @@ pub fn render_team_audit_panel(
                                         let s = this.sync_totp_input.read(cx).value().to_string();
                                         if s.trim().is_empty() { None } else { Some(s) }
                                     };
-                                    if let Err(e) = this.desktop_state.lock().unwrap().sync_auth(&url, &email, &pw, totp, false) {
-                                        this.desktop_state.lock().unwrap().last_error = Some(e.to_string());
+                                    {
+                                        let mut ds = this.desktop_state.lock().unwrap();
+                                        if let Err(e) = ds.sync_auth(&url, &email, &pw, totp, false) {
+                                            ds.last_error = Some(e.to_string());
+                                        }
                                     }
                                     (this.on_refresh)(window, cx);
                                 })),
@@ -154,8 +200,11 @@ pub fn render_team_audit_panel(
                                     let url = this.sync_url_input.read(cx).value().to_string();
                                     let email = this.sync_email_input.read(cx).value().to_string();
                                     let pw = this.sync_password_input.read(cx).value().to_string();
-                                    if let Err(e) = this.desktop_state.lock().unwrap().sync_auth(&url, &email, &pw, None, true) {
-                                        this.desktop_state.lock().unwrap().last_error = Some(e.to_string());
+                                    {
+                                        let mut ds = this.desktop_state.lock().unwrap();
+                                        if let Err(e) = ds.sync_auth(&url, &email, &pw, None, true) {
+                                            ds.last_error = Some(e.to_string());
+                                        }
                                     }
                                     (this.on_refresh)(window, cx);
                                 })),
@@ -165,9 +214,9 @@ pub fn render_team_audit_panel(
         // Teams & RBAC
         .child(
             v_flex()
-                .p_3()
+                .p_4()
                 .gap_2()
-                .rounded_md()
+                .rounded_lg()
                 .border_1()
                 .border_color(cx.theme().border)
                 .bg(cx.theme().sidebar)
@@ -184,8 +233,11 @@ pub fn render_team_audit_panel(
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let name = this.new_team_name_input.read(cx).value().to_string();
                                     if !name.trim().is_empty() {
-                                        if let Err(e) = this.desktop_state.lock().unwrap().sync_create_team(&name) {
-                                            this.desktop_state.lock().unwrap().last_error = Some(e.to_string());
+                                        {
+                                            let mut ds = this.desktop_state.lock().unwrap();
+                                            if let Err(e) = ds.sync_create_team(&name) {
+                                                ds.last_error = Some(e.to_string());
+                                            }
                                         }
                                         this.new_team_name_input.update(cx, |i, cx| i.set_value("", window, cx));
                                     }
@@ -206,8 +258,11 @@ pub fn render_team_audit_panel(
                                 .when(!active, |b| b.ghost())
                                 .label(format!("{} ({})", t.name, t.role.as_str()))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Err(e) = this.desktop_state.lock().unwrap().select_sync_team(tid) {
-                                        this.desktop_state.lock().unwrap().last_error = Some(e.to_string());
+                                    {
+                                        let mut ds = this.desktop_state.lock().unwrap();
+                                        if let Err(e) = ds.select_sync_team(tid) {
+                                            ds.last_error = Some(e.to_string());
+                                        }
                                     }
                                     (this.on_refresh)(window, cx);
                                 }))
@@ -226,8 +281,11 @@ pub fn render_team_audit_panel(
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let vname = this.new_team_vault_input.read(cx).value().to_string();
                                         if !vname.trim().is_empty() {
-                                            if let Err(e) = this.desktop_state.lock().unwrap().sync_create_team_vault(tid, &vname) {
-                                                this.desktop_state.lock().unwrap().last_error = Some(e.to_string());
+                                            {
+                                                let mut ds = this.desktop_state.lock().unwrap();
+                                                if let Err(e) = ds.sync_create_team_vault(tid, &vname) {
+                                                    ds.last_error = Some(e.to_string());
+                                                }
                                             }
                                             this.new_team_vault_input.update(cx, |i, cx| i.set_value("", window, cx));
                                         }
@@ -263,8 +321,11 @@ pub fn render_team_audit_panel(
                                         let email = this.invite_email_input.read(cx).value().to_string();
                                         let role = this.invite_role;
                                         if !email.trim().is_empty() {
-                                            if let Err(e) = this.desktop_state.lock().unwrap().sync_invite_member(tid, &email, role) {
-                                                this.desktop_state.lock().unwrap().last_error = Some(e.to_string());
+                                            {
+                                                let mut ds = this.desktop_state.lock().unwrap();
+                                                if let Err(e) = ds.sync_invite_member(tid, &email, role) {
+                                                    ds.last_error = Some(e.to_string());
+                                                }
                                             }
                                             this.invite_email_input.update(cx, |i, cx| i.set_value("", window, cx));
                                         }
@@ -288,8 +349,11 @@ pub fn render_team_audit_panel(
                                         .danger()
                                         .label("Revoke & Rotate Keys")
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            if let Err(e) = this.desktop_state.lock().unwrap().sync_revoke_member_and_rotate(tid, m_uid) {
-                                                this.desktop_state.lock().unwrap().last_error = Some(e.to_string());
+                                            {
+                                                let mut ds = this.desktop_state.lock().unwrap();
+                                                if let Err(e) = ds.sync_revoke_member_and_rotate(tid, m_uid) {
+                                                    ds.last_error = Some(e.to_string());
+                                                }
                                             }
                                             (this.on_refresh)(window, cx);
                                         })),
@@ -301,9 +365,9 @@ pub fn render_team_audit_panel(
         // Hash-Chained Audit Log
         .child(
             v_flex()
-                .p_3()
+                .p_4()
                 .gap_2()
-                .rounded_md()
+                .rounded_lg()
                 .border_1()
                 .border_color(cx.theme().border)
                 .bg(cx.theme().sidebar)
@@ -320,10 +384,12 @@ pub fn render_team_audit_panel(
                                         .ghost()
                                         .label("Refresh")
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            let mut ds = this.desktop_state.lock().unwrap();
-                                            let tid = ds.selected_team_id;
-                                            if let Err(e) = ds.sync_load_audit(tid) {
-                                                ds.last_error = Some(e.to_string());
+                                            {
+                                                let mut ds = this.desktop_state.lock().unwrap();
+                                                let tid = ds.selected_team_id;
+                                                if let Err(e) = ds.sync_load_audit(tid) {
+                                                    ds.last_error = Some(e.to_string());
+                                                }
                                             }
                                             (this.on_refresh)(window, cx);
                                         })),
@@ -335,10 +401,12 @@ pub fn render_team_audit_panel(
                                         .icon(IconName::ShieldCheck)
                                         .label("Verify Chain")
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            let mut ds = this.desktop_state.lock().unwrap();
-                                            let tid = ds.selected_team_id;
-                                            if let Err(e) = ds.sync_verify_audit(tid) {
-                                                ds.last_error = Some(e.to_string());
+                                            {
+                                                let mut ds = this.desktop_state.lock().unwrap();
+                                                let tid = ds.selected_team_id;
+                                                if let Err(e) = ds.sync_verify_audit(tid) {
+                                                    ds.last_error = Some(e.to_string());
+                                                }
                                             }
                                             (this.on_refresh)(window, cx);
                                         })),

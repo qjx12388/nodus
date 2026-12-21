@@ -25,15 +25,37 @@ pub fn render_known_hosts_panel(
         .size_full()
         .gap_3()
         .overflow_y_scroll()
-        .child(div().text_lg().font_bold().child(format!(
-            "Known Hosts & Drunken Bishop Verification ({})",
-            known_hosts.len()
-        )))
+        .child(
+            v_flex()
+                .gap_0p5()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().text_xl().font_bold().child("Known Hosts"))
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(cx.theme().secondary)
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(known_hosts.len().to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Pinned SSH host keys, SHA-256 fingerprints & Drunken Bishop verification"),
+                ),
+        )
         .when(known_hosts.is_empty(), |el| {
             el.child(
                 div()
                     .p_4()
-                    .rounded_md()
+                    .rounded_lg()
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().sidebar)
@@ -45,9 +67,9 @@ pub fn render_known_hosts_panel(
         .children(known_hosts.into_iter().map(|kh| {
             let khid = kh.id;
             v_flex()
-                .p_3()
+                .p_4()
                 .gap_2()
-                .rounded_md()
+                .rounded_lg()
                 .border_1()
                 .border_color(cx.theme().border)
                 .bg(cx.theme().sidebar)

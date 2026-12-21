@@ -30,7 +30,17 @@ pub fn render_logs_panel(
         .size_full()
         .gap_4()
         .overflow_y_scroll()
-        .child(div().text_lg().font_bold().child("Session Logs, Asciicast v2 Replay & Bookmarks"))
+        .child(
+            v_flex()
+                .gap_0p5()
+                .child(div().text_xl().font_bold().child("Logs & Replay"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Review recorded session transcripts, asciicast v2 replays & line bookmarks"),
+                ),
+        )
         .child(
             h_flex()
                 .flex_1()
@@ -42,9 +52,9 @@ pub fn render_logs_panel(
                         .gap_3()
                         .child(
                             v_flex()
-                                .p_3()
+                                .p_4()
                                 .gap_2()
-                                .rounded_md()
+                                .rounded_lg()
                                 .border_1()
                                 .border_color(cx.theme().border)
                                 .bg(cx.theme().sidebar)
@@ -108,9 +118,9 @@ pub fn render_logs_panel(
                         )
                         .child(
                             v_flex()
-                                .p_3()
+                                .p_4()
                                 .gap_2()
-                                .rounded_md()
+                                .rounded_lg()
                                 .border_1()
                                 .border_color(cx.theme().border)
                                 .bg(cx.theme().sidebar)
@@ -169,9 +179,9 @@ pub fn render_logs_panel(
 
                             el.child(
                                 v_flex()
-                                    .p_3()
+                                    .p_4()
                                     .gap_2()
-                                    .rounded_md()
+                                    .rounded_lg()
                                     .border_1()
                                     .border_color(cx.theme().primary)
                                     .bg(cx.theme().sidebar)
@@ -258,9 +268,9 @@ pub fn render_logs_panel(
                         .when_some(view.selected_log_text.clone(), |el, txt| {
                             el.child(
                                 v_flex()
-                                    .p_3()
+                                    .p_4()
                                     .gap_2()
-                                    .rounded_md()
+                                    .rounded_lg()
                                     .border_1()
                                     .border_color(cx.theme().border)
                                     .bg(cx.theme().sidebar)

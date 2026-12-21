@@ -16,7 +16,7 @@ use gpui::{
     Render, StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{InputState, TextareaState};
+use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use nodus_core::{KeyAlgorithm, PortForwardKind, ProtocolKind, VaultRole};
@@ -51,7 +51,16 @@ pub struct VaultView {
     pub host_grid_mode: bool,
     pub host_sort_mode: HostSortMode,
     pub host_drawer_mode: HostDrawerMode,
+    pub host_advanced_open: bool,
     pub show_group_form: bool,
+    pub show_key_form: bool,
+    pub show_ident_form: bool,
+    pub show_ppk_form: bool,
+    pub show_tunnel_form: bool,
+    pub show_snippet_form: bool,
+    pub show_theme_json: bool,
+    pub show_cloud_aws_form: bool,
+    pub show_cloud_do_form: bool,
     pub new_host_label: Entity<InputState>,
     pub new_host_addr: Entity<InputState>,
     pub new_host_port: Entity<InputState>,
@@ -126,6 +135,7 @@ pub struct VaultView {
     pub invite_role: VaultRole,
     pub ai_endpoint_input: Entity<InputState>,
     pub ai_model_input: Entity<InputState>,
+    pub ai_api_key_input: Entity<InputState>,
 
     // Cloud inputs
     pub cloud_aws_name_input: Entity<InputState>,
@@ -135,6 +145,7 @@ pub struct VaultView {
     pub cloud_aws_lightsail: bool,
     pub cloud_do_name_input: Entity<InputState>,
     pub cloud_do_token_input: Entity<InputState>,
+    _subs: Vec<gpui::Subscription>,
 }
 
 impl VaultView {
@@ -159,7 +170,30 @@ impl VaultView {
             )
         };
 
-        let host_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter hosts or #tags..."));
+        let host_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search hosts, tags, or type user@host[:port] to quick connect...")
+        });
+        let sub_host_search = cx.subscribe_in(&host_search_input, window, |this, _, ev: &InputEvent, window, cx| {
+            match ev {
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let raw = this.host_search_input.read(cx).value().trim().to_string();
+                    if DesktopState::parse_quick_connect(&raw).is_some() {
+                        {
+                            let mut ds = this.desktop_state.lock().unwrap();
+                            if let Err(e) = ds.open_quick_connect(&raw, false) {
+                                ds.last_error = Some(e.to_string());
+                            }
+                        }
+                        (this.on_refresh)(window, cx);
+                    }
+                }
+                _ => {}
+            }
+        });
         let new_host_label = cx.new(|cx| InputState::new(window, cx).placeholder("Label (e.g. prod-web-01)"));
         let new_host_addr = cx.new(|cx| InputState::new(window, cx).placeholder("Host / IP (e.g. 10.0.1.24)"));
         let new_host_port = cx.new(|cx| {
@@ -244,6 +278,11 @@ impl VaultView {
             i.set_value(&ai_model, window, cx);
             i
         });
+        let ai_api_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("API Key (keychain)")
+                .masked(true)
+        });
         let cloud_aws_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Account Name (e.g. AWS Prod)"));
         let cloud_aws_ak_input = cx.new(|cx| InputState::new(window, cx).placeholder("AWS Access Key ID"));
         let cloud_aws_sk_input = cx.new(|cx| InputState::new(window, cx).placeholder("AWS Secret Access Key").masked(true));
@@ -264,7 +303,16 @@ impl VaultView {
             host_grid_mode: true,
             host_sort_mode: HostSortMode::LabelAsc,
             host_drawer_mode: HostDrawerMode::Hidden,
+            host_advanced_open: false,
             show_group_form: false,
+            show_key_form: false,
+            show_ident_form: false,
+            show_ppk_form: false,
+            show_tunnel_form: false,
+            show_snippet_form: false,
+            show_theme_json: false,
+            show_cloud_aws_form: false,
+            show_cloud_do_form: false,
             new_host_label,
             new_host_addr,
             new_host_port,
@@ -329,6 +377,7 @@ impl VaultView {
             invite_role: VaultRole::Operator,
             ai_endpoint_input,
             ai_model_input,
+            ai_api_key_input,
             cloud_aws_name_input,
             cloud_aws_ak_input,
             cloud_aws_sk_input,
@@ -336,6 +385,7 @@ impl VaultView {
             cloud_aws_lightsail: true,
             cloud_do_name_input,
             cloud_do_token_input,
+            _subs: vec![sub_host_search],
         }
     }
 
@@ -401,7 +451,7 @@ impl Render for VaultView {
 
         let (cnt_hosts, cnt_keys, cnt_tunnels, cnt_snips, cnt_kh, cnt_logs) = counts;
         let nav_items: [(VaultSection, &str, IconName, Option<usize>); 9] = [
-            (VaultSection::Hosts, "Hosts & Groups", IconName::Server, Some(cnt_hosts)),
+            (VaultSection::Hosts, "Hosts", IconName::Server, Some(cnt_hosts)),
             (VaultSection::Keychain, "Keychain", IconName::KeyRound, Some(cnt_keys)),
             (VaultSection::PortForwarding, "Port Forwarding", IconName::Network, Some(cnt_tunnels)),
             (VaultSection::Snippets, "Snippets", IconName::Code, Some(cnt_snips)),
@@ -430,7 +480,7 @@ impl Render for VaultView {
             // Left Sidebar
             .child(
                 v_flex()
-                    .w(px(230.))
+                    .w(px(236.))
                     .h_full()
                     .p_3()
                     .gap_3()
@@ -439,7 +489,7 @@ impl Render for VaultView {
                     .border_color(cx.theme().border)
                     .child(
                         v_flex()
-                            .gap_1()
+                            .gap_1p5()
                             .child(
                                 div()
                                     .text_xs()
@@ -450,14 +500,25 @@ impl Render for VaultView {
                             .children(vaults.into_iter().map(|v| {
                                 let vid = v.id;
                                 let is_cur = active_vid == Some(vid);
+                                let subtitle = if is_cur {
+                                    format!("{cnt_hosts} hosts · {cnt_keys} keys")
+                                } else {
+                                    v.role.as_str().to_string()
+                                };
                                 h_flex()
                                     .id(("vault-switch", vid.as_u128() as u64))
-                                    .px_2p5()
-                                    .py_1p5()
-                                    .rounded_md()
-                                    .justify_between()
+                                    .p_2p5()
+                                    .gap_2p5()
+                                    .items_center()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .bg(cx.theme().background)
+                                    .border_color(if is_cur {
+                                        cx.theme().primary.opacity(0.55)
+                                    } else {
+                                        cx.theme().border
+                                    })
                                     .cursor_pointer()
-                                    .when(is_cur, |el| el.bg(cx.theme().primary).text_color(cx.theme().primary_foreground))
                                     .when(!is_cur, |el| el.hover(|s| s.bg(cx.theme().sidebar_accent)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.desktop_state.lock().unwrap().active_vault_id = Some(vid);
@@ -465,8 +526,35 @@ impl Render for VaultView {
                                         this.selected_group_filter = None;
                                         cx.notify();
                                     }))
-                                    .child(div().text_xs().font_medium().child(v.name))
-                                    .child(div().text_xs().opacity(0.75).child(v.role.as_str()))
+                                    .child(
+                                        div()
+                                            .text_color(if is_cur {
+                                                cx.theme().primary
+                                            } else {
+                                                cx.theme().muted_foreground
+                                            })
+                                            .child(IconName::ShieldCheck),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_bold()
+                                                    .text_color(cx.theme().foreground)
+                                                    .truncate()
+                                                    .child(v.name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .truncate()
+                                                    .child(subtitle),
+                                            ),
+                                    )
                             })),
                     )
                     .child(
@@ -483,21 +571,48 @@ impl Render for VaultView {
                             .children(nav_items.into_iter().enumerate().map(|(idx, (sec, label, icon, badge))| {
                                 let active = sec == section;
                                 let target_sec = sec.clone();
-                                let full_label = match badge {
-                                    Some(n) if n > 0 => format!("{label} ({n})"),
-                                    _ => label.to_string(),
-                                };
-                                Button::new(("vault-nav", idx))
+                                h_flex()
+                                    .id(("vault-nav", idx))
                                     .w_full()
-                                    .justify_start()
-                                    .icon(icon)
-                                    .label(full_label)
-                                    .when(active, |b| b.secondary())
-                                    .when(!active, |b| b.ghost())
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .gap_2()
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .when(active, |el| {
+                                        el.bg(cx.theme().primary.opacity(0.12))
+                                            .text_color(cx.theme().primary)
+                                            .font_semibold()
+                                    })
+                                    .when(!active, |el| {
+                                        el.text_color(cx.theme().foreground)
+                                            .hover(|s| s.bg(cx.theme().sidebar_accent))
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.desktop_state.lock().unwrap().vault_section = target_sec.clone();
                                         cx.notify();
                                     }))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(icon)
+                                            .child(div().text_sm().child(label)),
+                                    )
+                                    .when_some(badge.filter(|n| *n > 0), |el, n| {
+                                        el.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(cx.theme().secondary)
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(n.to_string()),
+                                        )
+                                    })
                             })),
                     )
                     // Termius-style Account & Sync status card at bottom of sidebar
@@ -505,7 +620,7 @@ impl Render for VaultView {
                         v_flex()
                             .p_2p5()
                             .gap_1p5()
-                            .rounded_md()
+                            .rounded_lg()
                             .border_1()
                             .border_color(cx.theme().border)
                             .bg(cx.theme().background)
@@ -559,6 +674,6 @@ impl Render for VaultView {
                     ),
             )
             // Main Content
-            .child(div().flex_1().h_full().p_4().overflow_hidden().child(main_panel))
+            .child(div().flex_1().h_full().p_5().overflow_hidden().child(main_panel))
     }
 }
