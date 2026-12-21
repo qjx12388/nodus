@@ -122,9 +122,20 @@ pub async fn sync_integration_live(
     integration: &mut CloudIntegration,
     overrides: &CloudEndpointOverrides,
 ) -> Result<CloudSyncReport> {
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()?;
+    let use_no_proxy = [
+        overrides.ec2_url.as_deref(),
+        overrides.lightsail_url.as_deref(),
+        overrides.digitalocean_url.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(nodus_core::is_loopback_url);
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20));
+    if use_no_proxy {
+        builder = builder.no_proxy();
+    }
+    let http = builder.build()?;
 
     let mut discovered = Vec::new();
     match &integration.credentials {

@@ -83,6 +83,7 @@ pub struct AppState {
     pub sync_tx: broadcast::Sender<SyncNotification>,
     pub live_hub: Arc<LiveShareHub>,
     pub http: reqwest::Client,
+    pub http_loopback: reqwest::Client,
 }
 
 impl AppState {
@@ -99,6 +100,19 @@ impl AppState {
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .map_err(|e| crate::error::ServerError::Internal(e.to_string()))?,
+            http_loopback: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .no_proxy()
+                .build()
+                .map_err(|e| crate::error::ServerError::Internal(e.to_string()))?,
         })
+    }
+
+    pub fn http_for(&self, url: &str) -> &reqwest::Client {
+        if nodus_core::is_loopback_url(url) {
+            &self.http_loopback
+        } else {
+            &self.http
+        }
     }
 }

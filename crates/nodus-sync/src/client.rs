@@ -185,9 +185,12 @@ pub struct SyncClient {
 impl SyncClient {
     pub fn new(base_url: impl Into<String>) -> Result<Self> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?;
+        let mut builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30));
+        if nodus_core::is_loopback_url(&base_url) {
+            builder = builder.no_proxy();
+        }
+        let http = builder.build()?;
         Ok(Self {
             base_url,
             http,

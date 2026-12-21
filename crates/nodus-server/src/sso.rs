@@ -342,7 +342,7 @@ pub async fn oidc_callback(
     let client_secret = cfg.2.unwrap_or_default();
 
     let token_res = state
-        .http
+        .http_for(&token_ep)
         .post(&token_ep)
         .form(&[
             ("grant_type", "authorization_code"),
@@ -376,7 +376,7 @@ pub async fn oidc_callback(
             .and_then(|v| v.as_str())
             .ok_or_else(|| ServerError::Unauthorized("missing oidc access_token".into()))?;
         let ui_res = state
-            .http
+            .http_for(&ui_ep)
             .get(&ui_ep)
             .bearer_auth(access_tok)
             .send()

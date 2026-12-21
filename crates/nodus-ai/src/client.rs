@@ -54,9 +54,6 @@ impl AiClient {
         prompt: &str,
     ) -> Result<AiCompletion> {
         let (sys_opt, red_user) = Self::prepare_redacted(system_prompt, prompt);
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .build()?;
 
         match provider {
             AiProviderConfig::OpenAiCompatible {
@@ -65,6 +62,7 @@ impl AiClient {
                 model,
             } => {
                 let url = normalize_openai_url(endpoint);
+                let http = build_http_client(&url, Some(std::time::Duration::from_secs(60)))?;
                 let mut messages = Vec::new();
                 if let Some(sys) = &sys_opt {
                     messages.push(serde_json::json!({ "role": "system", "content": sys }));
@@ -104,6 +102,7 @@ impl AiClient {
                 model,
             } => {
                 let url = format!("{}/v1/messages", endpoint.trim_end_matches('/'));
+                let http = build_http_client(&url, Some(std::time::Duration::from_secs(60)))?;
                 let mut body = serde_json::json!({
                     "model": model,
                     "max_tokens": 1024,
@@ -139,6 +138,7 @@ impl AiClient {
             }
             AiProviderConfig::Ollama { endpoint, model } => {
                 let url = format!("{}/api/chat", endpoint.trim_end_matches('/'));
+                let http = build_http_client(&url, Some(std::time::Duration::from_secs(60)))?;
                 let mut messages = Vec::new();
                 if let Some(sys) = &sys_opt {
                     messages.push(serde_json::json!({ "role": "system", "content": sys }));
@@ -221,8 +221,8 @@ impl AiClient {
                 api_key,
                 model,
             } => {
-                let http = reqwest::Client::new();
                 let url = normalize_openai_url(&endpoint);
+                let http = build_http_client(&url, None)?;
                 let mut messages = Vec::new();
                 if let Some(sys) = &sys_opt {
                     messages.push(serde_json::json!({ "role": "system", "content": sys }));
@@ -302,6 +302,20 @@ impl AiClient {
         let sys = "Explain the root cause of this terminal error output and give exact remediation commands.";
         Self::complete(provider, Some(sys), terminal_excerpt).await
     }
+}
+
+fn build_http_client(
+    url: &str,
+    timeout: Option<std::time::Duration>,
+) -> Result<reqwest::Client> {
+    let mut b = reqwest::Client::builder();
+    if let Some(t) = timeout {
+        b = b.timeout(t);
+    }
+    if nodus_core::is_loopback_url(url) {
+        b = b.no_proxy();
+    }
+    Ok(b.build()?)
 }
 
 fn normalize_openai_url(endpoint: &str) -> String {

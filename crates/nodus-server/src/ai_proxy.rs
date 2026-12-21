@@ -101,7 +101,7 @@ pub async fn complete_ai(
     }
     messages.push(serde_json::json!({ "role": "user", "content": req.prompt }));
 
-    let mut builder = state.http.post(upstream_url).json(&serde_json::json!({
+    let mut builder = state.http_for(upstream_url).post(upstream_url).json(&serde_json::json!({
         "model": model,
         "messages": messages,
         "max_tokens": req.max_tokens.unwrap_or(512),

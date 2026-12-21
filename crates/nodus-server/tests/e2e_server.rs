@@ -609,7 +609,7 @@ async fn sso_oidc_pkce_and_saml_acs_with_replay_protection() {
         .unwrap();
 
     // Non-admin must get 403 trying to configure SSO for team
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let forbidden_res = http
         .post(format!("{}/v1/orgs/{}/sso", srv.base_url, team.team_id))
         .bearer_auth(c_op.access_token().unwrap())

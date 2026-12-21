@@ -24,6 +24,32 @@ pub use tunnel::*;
 pub use vault::*;
 pub use workspace::*;
 
+/// Returns `true` if `url` targets a loopback host (`localhost`, `127.0.0.0/8`, or `::1`).
+pub fn is_loopback_url(url: &str) -> bool {
+    let after_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +222,28 @@ mod tests {
         let json = prod.to_json().unwrap();
         let parsed = TerminalTheme::from_json(&json).unwrap();
         assert_eq!(prod, parsed);
+    }
+
+    #[test]
+    fn is_loopback_url_matches_local_addresses_only() {
+        for url in [
+            "http://127.0.0.1:8787",
+            "http://localhost:11434/api/chat",
+            "http://[::1]:8080",
+            "http://u:p@127.0.0.1:9000/x",
+            "http://127.1.2.3:80/foo",
+            "http://LOCALHOST/bar",
+        ] {
+            assert!(is_loopback_url(url), "expected loopback for {url}");
+        }
+        for url in [
+            "https://api.openai.com/v1",
+            "https://localhost.example.com",
+            "https://127.0.0.1.evil.com",
+            "http://10.0.0.1:8787",
+            "http://[::2]:8080",
+        ] {
+            assert!(!is_loopback_url(url), "expected non-loopback for {url}");
+        }
     }
 }
