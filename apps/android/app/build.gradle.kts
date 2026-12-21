@@ -13,8 +13,8 @@ android {
         applicationId = "dev.nodus.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = System.getenv("NODUS_VERSION")?.takeIf { it.isNotBlank() } ?: "0.0.1"
+        versionCode = 2
+        versionName = System.getenv("NODUS_VERSION")?.takeIf { it.isNotBlank() } ?: "0.0.2"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
