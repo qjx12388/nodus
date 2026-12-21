@@ -480,12 +480,23 @@ impl TerminalEngine {
 
         match key {
             TerminalKey::Char(ch) => {
-                if mods.ctrl && ch.is_ascii_alphabetic() {
-                    let ctrl_byte = (ch.to_ascii_lowercase() as u8) - b'a' + 1;
-                    if mods.alt {
-                        return vec![0x1b, ctrl_byte];
+                if mods.ctrl {
+                    let ctrl_byte = if ch.is_ascii_alphabetic() {
+                        Some((ch.to_ascii_lowercase() as u8) - b'a' + 1)
+                    } else {
+                        match ch {
+                            '@' | ' ' => Some(0x00),
+                            '[' => Some(0x1b),
+                            '\\' => Some(0x1c),
+                            ']' => Some(0x1d),
+                            '^' => Some(0x1e),
+                            '_' => Some(0x1f),
+                            _ => None,
+                        }
+                    };
+                    if let Some(b) = ctrl_byte {
+                        return if mods.alt { vec![0x1b, b] } else { vec![b] };
                     }
-                    return vec![ctrl_byte];
                 }
                 if kitty && (mods.ctrl || mods.alt || mods.super_key) {
                     return format!("\x1b[{};{}u", ch as u32, mod_param).into_bytes();
@@ -745,5 +756,18 @@ mod tests {
             .lines
             .iter()
             .all(|r| !r.cells.iter().map(|c| c.ch).collect::<String>().contains("line-2")));
+    }
+
+    #[test]
+    fn encode_key_handles_posix_ctrl_keys() {
+        let eng = TerminalEngine::new(40, 4, 100);
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert_eq!(eng.encode_key(TerminalKey::Char('l'), ctrl), vec![0x0c]);
+        assert_eq!(eng.encode_key(TerminalKey::Char(']'), ctrl), vec![0x1d]);
+        assert_eq!(eng.encode_key(TerminalKey::Char(' '), ctrl), vec![0x00]);
+        assert_eq!(eng.encode_key(TerminalKey::Char('\\'), ctrl), vec![0x1c]);
     }
 }

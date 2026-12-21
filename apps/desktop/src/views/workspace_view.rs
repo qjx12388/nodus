@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use gpui::{
-    AnyElement, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, AppContext as _, ClipboardItem, Context, Entity, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -21,6 +21,7 @@ pub struct WorkspaceView {
     workspace_id: Uuid,
     on_refresh: RefreshCallback,
     pane_views: HashMap<Uuid, Entity<TerminalView>>,
+    last_focused_pane: Option<Uuid>,
     live_share_popover: bool,
     snippet_filter_input: Entity<InputState>,
     _sub: gpui::Subscription,
@@ -45,6 +46,7 @@ impl WorkspaceView {
             workspace_id,
             on_refresh,
             pane_views: HashMap::new(),
+            last_focused_pane: None,
             live_share_popover: false,
             snippet_filter_input,
             _sub,
@@ -111,99 +113,67 @@ impl WorkspaceView {
                         }
                         cx.notify();
                     }))
-                    .child(
-                        h_flex()
-                            .px_2()
-                            .py_0p5()
-                            .gap_1()
-                            .justify_between()
-                            .items_center()
-                            .bg(if is_focused {
-                                cx.theme().secondary
-                            } else {
-                                cx.theme().tab_bar
-                            })
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .when(ws.multiexec_enabled, |el| {
-                                        el.child(
-                                            Button::new(("me-chk", pid.as_u128() as u64))
-                                                .compact()
-                                                .ghost()
-                                                .label(if in_multiexec { "[✓]" } else { "[ ]" })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(ws) =
-                                                        this.desktop_state.lock().unwrap().workspaces.get_mut(&ws_id)
-                                                    {
-                                                        if ws.multiexec_selected.contains(&pid) {
-                                                            ws.multiexec_selected.remove(&pid);
-                                                        } else {
-                                                            ws.multiexec_selected.insert(pid);
+                    .when(can_close || ws.multiexec_enabled, |el| {
+                        el.child(
+                            h_flex()
+                                .px_2()
+                                .py_0p5()
+                                .gap_1()
+                                .justify_between()
+                                .items_center()
+                                .bg(if is_focused {
+                                    cx.theme().secondary
+                                } else {
+                                    cx.theme().tab_bar
+                                })
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .when(ws.multiexec_enabled, |el2| {
+                                            el2.child(
+                                                Button::new(("me-chk", pid.as_u128() as u64))
+                                                    .compact()
+                                                    .ghost()
+                                                    .icon(if in_multiexec {
+                                                        IconName::Check
+                                                    } else {
+                                                        IconName::Circle
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(ws) =
+                                                            this.desktop_state.lock().unwrap().workspaces.get_mut(&ws_id)
+                                                        {
+                                                            if ws.multiexec_selected.contains(&pid) {
+                                                                ws.multiexec_selected.remove(&pid);
+                                                            } else {
+                                                                ws.multiexec_selected.insert(pid);
+                                                            }
                                                         }
-                                                    }
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    })
-                                    .child(div().text_xs().font_medium().child(title.clone())),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        Button::new(("pane-splith", pid.as_u128() as u64))
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        })
+                                        .child(div().text_xs().font_medium().child(title.clone())),
+                                )
+                                .when(can_close, |el2| {
+                                    el2.child(
+                                        Button::new(("pane-close", pid.as_u128() as u64))
                                             .ghost()
                                             .compact()
-                                            .icon(IconName::Columns2)
-                                            .tooltip("Split Right (⌘D)")
+                                            .icon(IconName::X)
+                                            .tooltip("Close Pane")
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                let mut st = this.desktop_state.lock().unwrap();
-                                                if let Some(ws) = st.workspaces.get_mut(&ws_id) {
-                                                    ws.focused_pane = pid;
-                                                }
-                                                let host = st.panes.get(&pid).and_then(|p| p.host_id);
-                                                if let Err(e) = st.split_focused_pane(ws_id, SplitAxis::Horizontal, host) {
-                                                    st.last_error = Some(e.to_string());
-                                                }
-                                                drop(st);
+                                                let _ = this.desktop_state.lock().unwrap().close_workspace_pane(ws_id, pid);
+                                                this.pane_views.remove(&pid);
                                                 (this.on_refresh)(window, cx);
                                             })),
                                     )
-                                    .child(
-                                        Button::new(("pane-splitv", pid.as_u128() as u64))
-                                            .ghost()
-                                            .compact()
-                                            .label("Split H")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                let mut st = this.desktop_state.lock().unwrap();
-                                                if let Some(ws) = st.workspaces.get_mut(&ws_id) {
-                                                    ws.focused_pane = pid;
-                                                }
-                                                let host = st.panes.get(&pid).and_then(|p| p.host_id);
-                                                if let Err(e) = st.split_focused_pane(ws_id, SplitAxis::Vertical, host) {
-                                                    st.last_error = Some(e.to_string());
-                                                }
-                                                drop(st);
-                                                (this.on_refresh)(window, cx);
-                                            })),
-                                    )
-                                    .when(can_close, |el| {
-                                        el.child(
-                                            Button::new(("pane-close", pid.as_u128() as u64))
-                                                .ghost()
-                                                .compact()
-                                                .icon(IconName::X)
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    let _ = this.desktop_state.lock().unwrap().close_workspace_pane(ws_id, pid);
-                                                    this.pane_views.remove(&pid);
-                                                    (this.on_refresh)(window, cx);
-                                                })),
-                                        )
-                                    }),
-                            ),
-                    )
+                                }),
+                        )
+                    })
                     .child(match tv_opt {
                         Some(tv) => div().flex_1().size_full().child(tv).into_any_element(),
                         None => div().flex_1().child("Pane unavailable").into_any_element(),
@@ -280,6 +250,12 @@ impl Render for WorkspaceView {
         } else {
             self.render_node(&ws.root, &ws, pane_count > 1, window, cx)
         };
+        if self.last_focused_pane != Some(ws.focused_pane) {
+            self.last_focused_pane = Some(ws.focused_pane);
+            if let Some(tv) = self.pane_views.get(&ws.focused_pane) {
+                tv.read(cx).focus_handle(cx).focus(window, cx);
+            }
+        }
 
         v_flex()
             .size_full()
@@ -296,8 +272,50 @@ impl Render for WorkspaceView {
                     .border_color(cx.theme().border)
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_1p5()
                             .items_center()
+                            .child(
+                                Button::new(("ws-split-right", ws_id.as_u128() as u64))
+                                    .compact()
+                                    .secondary()
+                                    .icon(IconName::Columns2)
+                                    .label("Split Right")
+                                    .tooltip("Split Right (⌘D)")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let mut st = this.desktop_state.lock().unwrap();
+                                        let host = st
+                                            .workspaces
+                                            .get(&ws_id)
+                                            .and_then(|w| st.panes.get(&w.focused_pane))
+                                            .and_then(|p| p.host_id);
+                                        if let Err(e) = st.split_focused_pane(ws_id, SplitAxis::Horizontal, host) {
+                                            st.last_error = Some(e.to_string());
+                                        }
+                                        drop(st);
+                                        (this.on_refresh)(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("ws-split-down", ws_id.as_u128() as u64))
+                                    .compact()
+                                    .secondary()
+                                    .icon(IconName::Rows2)
+                                    .label("Split Down")
+                                    .tooltip("Split Down (⌘⇧D)")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let mut st = this.desktop_state.lock().unwrap();
+                                        let host = st
+                                            .workspaces
+                                            .get(&ws_id)
+                                            .and_then(|w| st.panes.get(&w.focused_pane))
+                                            .and_then(|p| p.host_id);
+                                        if let Err(e) = st.split_focused_pane(ws_id, SplitAxis::Vertical, host) {
+                                            st.last_error = Some(e.to_string());
+                                        }
+                                        drop(st);
+                                        (this.on_refresh)(window, cx);
+                                    })),
+                            )
                             .child(
                                 Button::new(("ws-multiexec", ws_id.as_u128() as u64))
                                     .compact()
@@ -305,9 +323,9 @@ impl Render for WorkspaceView {
                                     .when(ws.multiexec_enabled, |b| b.warning())
                                     .when(!ws.multiexec_enabled, |b| b.secondary())
                                     .label(if ws.multiexec_enabled {
-                                        format!("MultiExec ON ({} panes)", ws.multiexec_selected.len())
+                                        format!("Broadcast ON ({})", ws.multiexec_selected.len())
                                     } else {
-                                        "MultiExec".into()
+                                        "Broadcast".into()
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(w) = this.desktop_state.lock().unwrap().workspaces.get_mut(&ws_id) {
@@ -550,9 +568,9 @@ impl Render for WorkspaceView {
                         let focused_pid = ws.focused_pane;
                         el.child(
                             v_flex()
-                                .w(px(280.))
+                                .w(px(290.))
                                 .h_full()
-                                .p_2p5()
+                                .p_3()
                                 .gap_2()
                                 .rounded_md()
                                 .border_1()
@@ -583,64 +601,68 @@ impl Render for WorkspaceView {
                                     v_flex()
                                         .id("ws-snips-list")
                                         .flex_1()
-                                        .gap_1p5()
+                                        .gap_2()
                                         .overflow_y_scroll()
                                         .children(snippets.into_iter().map(|s| {
                                             let sid = s.id;
                                             let script_run = s.script.clone();
                                             let script_ins = s.script.clone();
                                             v_flex()
-                                                .p_2()
-                                                .gap_1()
-                                                .rounded_sm()
+                                                .p_3()
+                                                .gap_2()
+                                                .rounded_md()
                                                 .border_1()
                                                 .border_color(cx.theme().border)
                                                 .bg(cx.theme().background)
-                                                .child(
-                                                    h_flex()
-                                                        .justify_between()
-                                                        .items_center()
-                                                        .child(div().text_xs().font_semibold().truncate().child(s.name))
-                                                        .child(
-                                                            h_flex()
-                                                                .gap_1()
-                                                                .child(
-                                                                    Button::new(("snip-ins", sid.as_u128() as u64))
-                                                                        .ghost()
-                                                                        .compact()
-                                                                        .label("Paste")
-                                                                        .on_click(cx.listener(move |this, _, _, _| {
-                                                                            this.desktop_state.lock().unwrap().record_broadcast_or_single(
-                                                                                ws_id,
-                                                                                focused_pid,
-                                                                                script_ins.as_bytes(),
-                                                                            );
-                                                                        })),
-                                                                )
-                                                                .child(
-                                                                    Button::new(("snip-run", sid.as_u128() as u64))
-                                                                        .primary()
-                                                                        .compact()
-                                                                        .icon(IconName::Play)
-                                                                        .label("Run")
-                                                                        .on_click(cx.listener(move |this, _, _, _| {
-                                                                            let cmd = format!("{}\r", script_run.trim_end());
-                                                                            this.desktop_state.lock().unwrap().record_broadcast_or_single(
-                                                                                ws_id,
-                                                                                focused_pid,
-                                                                                cmd.as_bytes(),
-                                                                            );
-                                                                        })),
-                                                                ),
-                                                        ),
-                                                )
+                                                .child(div().text_xs().font_semibold().truncate().child(s.name))
                                                 .child(
                                                     div()
+                                                        .p_2()
+                                                        .rounded_sm()
+                                                        .bg(cx.theme().tab_bar)
                                                         .text_xs()
                                                         .font_family("Menlo")
-                                                        .text_color(cx.theme().muted_foreground)
+                                                        .text_color(cx.theme().foreground)
                                                         .truncate()
                                                         .child(s.script),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            Button::new(("snip-run", sid.as_u128() as u64))
+                                                                .primary()
+                                                                .compact()
+                                                                .flex_1()
+                                                                .icon(IconName::Play)
+                                                                .label("Run")
+                                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                                    let rendered = nodus_core::render_snippet(&script_run, &std::collections::BTreeMap::new())
+                                                                        .unwrap_or_else(|_| script_run.clone());
+                                                                    let cmd = format!("{}\r", rendered.trim_end());
+                                                                    this.desktop_state.lock().unwrap().record_broadcast_or_single(
+                                                                        ws_id,
+                                                                        focused_pid,
+                                                                        cmd.as_bytes(),
+                                                                    );
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            Button::new(("snip-ins", sid.as_u128() as u64))
+                                                                .secondary()
+                                                                .compact()
+                                                                .flex_1()
+                                                                .label("Paste")
+                                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                                    let rendered = nodus_core::render_snippet(&script_ins, &std::collections::BTreeMap::new())
+                                                                        .unwrap_or_else(|_| script_ins.clone());
+                                                                    this.desktop_state.lock().unwrap().record_broadcast_or_single(
+                                                                        ws_id,
+                                                                        focused_pid,
+                                                                        rendered.as_bytes(),
+                                                                    );
+                                                                })),
+                                                        ),
                                                 )
                                         })),
                                 ),

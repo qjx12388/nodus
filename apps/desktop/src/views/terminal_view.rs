@@ -551,8 +551,8 @@ impl Render for TerminalView {
             })
             .child(
                 h_flex()
-                    .px_2()
-                    .py_1()
+                    .px_3()
+                    .py_1p5()
                     .gap_2()
                     .justify_between()
                     .items_center()
@@ -563,7 +563,14 @@ impl Render for TerminalView {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(div().text_xs().font_semibold().child(self.pane.title.clone()))
+                            .child(
+                                div()
+                                    .w(px(7.))
+                                    .h(px(7.))
+                                    .rounded_full()
+                                    .bg(status_color),
+                            )
+                            .child(div().text_xs().font_bold().child(self.pane.title.clone()))
                             .child(
                                 div()
                                     .text_xs()
@@ -759,31 +766,42 @@ impl Render for TerminalView {
                     .id(("term-surface", self.pane.pane_id.as_u128() as u64))
                     .flex_1()
                     .size_full()
-                    .p_1()
+                    .px_3()
+                    .py_2()
                     .track_focus(&term_focus)
                     .cursor_text()
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                         let m = &ev.keystroke.modifiers;
+                        let term_shortcut_mod = if cfg!(target_os = "macos") {
+                            m.platform && !m.control
+                        } else {
+                            m.control && m.shift
+                        };
                         if (m.platform || (m.control && m.shift))
                             && ev.keystroke.key == "c"
                             && this.sel_anchor.is_some()
                         {
+                            cx.stop_propagation();
                             this.copy_selection(cx);
                             return;
                         }
                         if (m.platform || (m.control && m.shift)) && ev.keystroke.key == "v" {
+                            cx.stop_propagation();
                             this.handle_paste(cx);
                             return;
                         }
-                        if (m.platform || m.control) && ev.keystroke.key == "f" {
+                        if term_shortcut_mod && ev.keystroke.key == "f" {
+                            cx.stop_propagation();
                             this.toggle_search(window, cx);
                             return;
                         }
-                        if (m.platform || m.control) && ev.keystroke.key == "i" {
+                        if term_shortcut_mod && ev.keystroke.key == "i" {
+                            cx.stop_propagation();
                             this.toggle_ai_bar(window, cx);
                             return;
                         }
                         if m.alt && ev.keystroke.key == "right" && this.ghost_hint.is_some() {
+                            cx.stop_propagation();
                             this.accept_ghost(cx);
                             return;
                         }
@@ -795,6 +813,7 @@ impl Render for TerminalView {
                             ev.keystroke.key.as_str(),
                             ev.keystroke.key_char.as_deref(),
                         ) {
+                            cx.stop_propagation();
                             match tkey {
                                 TerminalKey::Enter => {
                                     let cmd = std::mem::take(&mut this.typed_line);
@@ -997,6 +1016,9 @@ impl Render for TerminalView {
                                     let mut run_color: Option<gpui::Hsla> = None;
 
                                     for (col_idx, cell) in row.cells.iter().enumerate() {
+                                        if (cell.flags & CellStyleFlags::WIDE_SPACER.bits()) != 0 {
+                                            continue;
+                                        }
                                         let in_sel = sel_range.is_some_and(|(s, e)| {
                                             (row.row_index, col_idx) >= s && (row.row_index, col_idx) <= e
                                         });
@@ -1198,7 +1220,7 @@ impl Render for TerminalView {
                                             None,
                                         );
                                         let _ = shaped_hint.paint(
-                                            point(cx_pos + cell_w, cy_pos),
+                                            point(cx_pos, cy_pos),
                                             line_h,
                                             TextAlign::Left,
                                             None,
@@ -1215,8 +1237,8 @@ impl Render for TerminalView {
             // Termius-style bottom session status & controls footer
             .child(
                 h_flex()
-                    .px_2()
-                    .py_0p5()
+                    .px_3()
+                    .py_1()
                     .gap_2()
                     .justify_between()
                     .items_center()
@@ -1227,7 +1249,14 @@ impl Render for TerminalView {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(div().text_xs().font_semibold().text_color(status_color).child(format!("● {conn_status}")))
+                            .child(
+                                div()
+                                    .w(px(7.))
+                                    .h(px(7.))
+                                    .rounded_full()
+                                    .bg(status_color),
+                            )
+                            .child(div().text_xs().font_semibold().text_color(status_color).child(conn_status))
                             .when(is_disconnected, |el| {
                                 el.child(
                                     Button::new(("term-reconn", pane_id_for_reconnect.as_u128() as u64))
@@ -1252,6 +1281,10 @@ impl Render for TerminalView {
                                             {
                                                 this.pane = p;
                                                 this.grid_cache.borrow_mut().take();
+                                                this.sel_anchor = None;
+                                                this.sel_head = None;
+                                                this.typed_line.clear();
+                                                this.ghost_hint = None;
                                             }
                                             cx.notify();
                                         })),
@@ -1268,7 +1301,7 @@ impl Render for TerminalView {
                     )
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_1p5()
                             .items_center()
                             .when(scroll_offset > 0, |el| {
                                 el.child(
@@ -1288,6 +1321,28 @@ impl Render for TerminalView {
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!("{}×{} · {} · {:.0}pt", grid_dims.0, grid_dims.1, theme_name_footer, font_size)),
+                            )
+                            .child(
+                                Button::new(("term-zoom-out", pane_id_for_reconnect.as_u128() as u64))
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::Minus)
+                                    .tooltip("Decrease Font Size")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.desktop_state.lock().unwrap().zoom_font(-1.0);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(("term-zoom-in", pane_id_for_reconnect.as_u128() as u64))
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::Plus)
+                                    .tooltip("Increase Font Size")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.desktop_state.lock().unwrap().zoom_font(1.0);
+                                        cx.notify();
+                                    })),
                             )
                             .child(
                                 Button::new(("term-clear", pane_id_for_reconnect.as_u128() as u64))

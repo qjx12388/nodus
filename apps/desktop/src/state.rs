@@ -161,11 +161,32 @@ impl SessionInputSink {
             SessionInputSink::Serial(_) | SessionInputSink::Disconnected => {}
         }
     }
+    pub fn close(&self) {
+        match self {
+            SessionInputSink::Ssh(tx) => {
+                let _ = tx.send(nodus_ssh::ShellCommand::Close);
+            }
+            SessionInputSink::Mosh(tx) => {
+                let _ = tx.send(MoshCmd::Close);
+            }
+            SessionInputSink::Telnet(tx) => {
+                let _ = tx.send(TelnetCmd::Close);
+            }
+            SessionInputSink::Serial(tx) => {
+                let _ = tx.send(SerialCmd::Close);
+            }
+            SessionInputSink::Local(tx) => {
+                let _ = tx.send(PtyCmd::Close);
+            }
+            SessionInputSink::Disconnected => {}
+        }
+    }
 }
 
 pub struct LiveTerminalPane {
     pub pane_id: Uuid,
     pub host_id: Option<Uuid>,
+    pub quick_connect_target: Option<String>,
     pub title: String,
     pub protocol: ProtocolKind,
     pub group_accent: Option<u32>,
@@ -525,6 +546,7 @@ impl DesktopState {
         self.active_vault_id = Some(vid);
         self.first_run_recovery_key = Some(rk.to_formatted_string());
         self.touch_activity();
+        self.bump_ui_epoch();
         Ok(rk)
     }
 
@@ -543,6 +565,7 @@ impl DesktopState {
         self.active_vault_id = Some(vid);
         self.touch_activity();
         self.last_error = None;
+        self.bump_ui_epoch();
         Ok(())
     }
 
@@ -578,6 +601,7 @@ impl DesktopState {
         self.active_vault_id = Some(vid);
         self.touch_activity();
         self.last_error = None;
+        self.bump_ui_epoch();
         Ok(())
     }
 
@@ -595,6 +619,7 @@ impl DesktopState {
         self.active_vault_id = Some(vid);
         self.touch_activity();
         self.last_error = None;
+        self.bump_ui_epoch();
         Ok(())
     }
 
@@ -648,9 +673,12 @@ impl DesktopState {
             let removed = self.tabs.remove(idx);
             match removed.kind {
                 TabKind::Workspace { workspace_id } => {
+                    self.stop_workspace_live_share(workspace_id);
                     if let Some(ws) = self.workspaces.remove(&workspace_id) {
                         for pid in ws.root.leaf_ids() {
-                            self.panes.remove(&pid);
+                            if let Some(pane) = self.panes.remove(&pid) {
+                                pane.sink.lock().unwrap().close();
+                            }
                         }
                     }
                 }
@@ -849,78 +877,9 @@ impl DesktopState {
         }
 
         // Transient direct connect without saving host entry
-        let guard = self.store.lock().unwrap();
-        let store = guard.as_ref().ok_or_else(|| anyhow!("vault is locked"))?;
-        let khs = Arc::new(RwLock::new(store.list_known_hosts(vid)?));
-        drop(guard);
-
-        let transient_host = Host {
-            id: Uuid::now_v7(),
-            vault_id: vid,
-            group_id: None,
-            label: label.clone(),
-            address,
-            protocol,
-            username_override: user.clone(),
-            identity_id: None,
-            jump_chain: None,
-            proxy: None,
-            ssh: SshOverrides {
-                port: Some(port),
-                ..Default::default()
-            },
-            mosh: MoshOptions::default(),
-            telnet: TelnetOptions {
-                port,
-                ..Default::default()
-            },
-            serial: SerialOptions::default(),
-            terminal_theme_id: None,
-            startup_snippet_id: None,
-            env: BTreeMap::new(),
-            tags: vec![],
-            notes: String::new(),
-            cloud_origin: None,
-            stale: false,
-            updated_hlc: nodus_core::HlcTimestamp::now("quick"),
-            deleted: false,
-        };
-        let eff = EffectiveHostConfig::resolve(&transient_host, &HashMap::new())?;
-        let default_user = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .unwrap_or_else(|_| "root".into());
-        let handle = OpaqueAuthHandle::unauthenticated(eff.clone(), user.unwrap_or(default_user));
-
         let pane_id = Uuid::now_v7();
-        let pane = Arc::new(LiveTerminalPane {
-            pane_id,
-            host_id: None,
-            title: label.clone(),
-            protocol,
-            group_accent: None,
-            theme_override: None,
-            engine: Arc::new(Mutex::new(TerminalEngine::new(100, 32, 10_000))),
-            sink: Arc::new(Mutex::new(SessionInputSink::Disconnected)),
-            ssh_conn: Arc::new(Mutex::new(None)),
-            sftp_client: Arc::new(Mutex::new(None)),
-            status: Arc::new(Mutex::new(ConnectionStatus::Connecting)),
-            status_badge: Arc::new(Mutex::new(ProgramStatus::Idle)),
-            cwd: Arc::new(Mutex::new(None)),
-            recorder: Arc::new(Mutex::new(None)),
-            share_mirror_tx: Arc::new(Mutex::new(None)),
-            render_epoch: Arc::new(AtomicU64::new(1)),
-            ui_epoch: Arc::clone(&self.ui_epoch),
-            last_dirty_at: Arc::new(Mutex::new(Instant::now())),
-        });
-        self.spawn_remote_protocol_task(
-            Arc::clone(&pane),
-            transient_host,
-            eff,
-            vec![handle],
-            khs,
-            None,
-            Arc::clone(&self.store),
-        );
+        let pane = self.spawn_quick_connect_pane(pane_id, raw, user, address, port, protocol)?;
+        let label = pane.title.clone();
         self.panes.insert(pane_id, pane);
 
         let ws_id = Uuid::now_v7();
@@ -977,15 +936,117 @@ impl DesktopState {
     }
 
     pub fn reconnect_pane(&mut self, pane_id: Uuid) -> Result<()> {
-        let host_id = self
-            .panes
-            .get(&pane_id)
-            .ok_or_else(|| anyhow!("pane not found"))?
-            .host_id;
-        let replacement = self.spawn_pane_for_host_with_id(pane_id, host_id)?;
+        let (host_id, qc_target) = {
+            let old = self
+                .panes
+                .get(&pane_id)
+                .ok_or_else(|| anyhow!("pane not found"))?;
+            old.sink.lock().unwrap().close();
+            (old.host_id, old.quick_connect_target.clone())
+        };
+        let replacement = if host_id.is_none()
+            && let Some(raw) = qc_target
+        {
+            let (user, address, port, protocol) = Self::parse_quick_connect(&raw)
+                .ok_or_else(|| anyhow!("invalid quick connect target"))?;
+            self.spawn_quick_connect_pane(pane_id, &raw, user, address, port, protocol)?
+        } else {
+            self.spawn_pane_for_host_with_id(pane_id, host_id)?
+        };
         self.panes.insert(pane_id, replacement);
         self.bump_ui_epoch();
         Ok(())
+    }
+
+    fn spawn_quick_connect_pane(
+        &self,
+        pane_id: Uuid,
+        raw: &str,
+        user: Option<String>,
+        address: String,
+        port: u16,
+        protocol: ProtocolKind,
+    ) -> Result<Arc<LiveTerminalPane>> {
+        let vid = self
+            .active_vault_id
+            .ok_or_else(|| anyhow!("unlock vault first"))?;
+        let label = match &user {
+            Some(u) => format!("{u}@{address}"),
+            None => address.clone(),
+        };
+        let guard = self.store.lock().unwrap();
+        let store = guard.as_ref().ok_or_else(|| anyhow!("vault is locked"))?;
+        let khs = Arc::new(RwLock::new(store.list_known_hosts(vid)?));
+        drop(guard);
+
+        let transient_host = Host {
+            id: Uuid::now_v7(),
+            vault_id: vid,
+            group_id: None,
+            label: label.clone(),
+            address,
+            protocol,
+            username_override: user.clone(),
+            identity_id: None,
+            jump_chain: None,
+            proxy: None,
+            ssh: SshOverrides {
+                port: Some(port),
+                ..Default::default()
+            },
+            mosh: MoshOptions::default(),
+            telnet: TelnetOptions {
+                port,
+                ..Default::default()
+            },
+            serial: SerialOptions::default(),
+            terminal_theme_id: None,
+            startup_snippet_id: None,
+            env: BTreeMap::new(),
+            tags: vec![],
+            notes: String::new(),
+            cloud_origin: None,
+            stale: false,
+            updated_hlc: nodus_core::HlcTimestamp::now("quick"),
+            deleted: false,
+        };
+        let eff = EffectiveHostConfig::resolve(&transient_host, &HashMap::new())?;
+        let default_user = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "root".into());
+        let handle = OpaqueAuthHandle::unauthenticated(eff.clone(), user.unwrap_or(default_user));
+
+        let pane = Arc::new(LiveTerminalPane {
+            pane_id,
+            host_id: None,
+            quick_connect_target: Some(raw.to_string()),
+            title: label,
+            protocol,
+            group_accent: None,
+            theme_override: None,
+            engine: Arc::new(Mutex::new(TerminalEngine::new(100, 32, 10_000))),
+            sink: Arc::new(Mutex::new(SessionInputSink::Disconnected)),
+            ssh_conn: Arc::new(Mutex::new(None)),
+            sftp_client: Arc::new(Mutex::new(None)),
+            status: Arc::new(Mutex::new(ConnectionStatus::Connecting)),
+            status_badge: Arc::new(Mutex::new(ProgramStatus::Idle)),
+            cwd: Arc::new(Mutex::new(None)),
+            recorder: Arc::new(Mutex::new(None)),
+            share_mirror_tx: Arc::new(Mutex::new(None)),
+            render_epoch: Arc::new(AtomicU64::new(1)),
+            ui_epoch: Arc::clone(&self.ui_epoch),
+            last_dirty_at: Arc::new(Mutex::new(Instant::now())),
+        });
+        self.spawn_remote_protocol_task(
+            Arc::clone(&pane),
+            transient_host,
+            eff,
+            vec![handle],
+            khs,
+            None,
+            Arc::clone(&self.store),
+        );
+        Ok(pane)
     }
 
     pub fn split_focused_pane(
@@ -1026,7 +1087,9 @@ impl DesktopState {
             .get_mut(&workspace_id)
             .ok_or_else(|| anyhow!("workspace not found"))?;
         ws.root.close_pane(pane_id)?;
-        self.panes.remove(&pane_id);
+        if let Some(pane) = self.panes.remove(&pane_id) {
+            pane.sink.lock().unwrap().close();
+        }
         ws.multiexec_selected.remove(&pane_id);
         if ws.focused_pane == pane_id
             && let Some(first) = ws.root.leaf_ids().first().copied()
@@ -1051,6 +1114,8 @@ impl DesktopState {
         drop(guard);
 
         let rt = self.runtime.clone();
+        let store_ref = Arc::clone(&self.store);
+        let ui_epoch = Arc::clone(&self.ui_epoch);
         let sftp_arc = rt.block_on(async move {
             let conn = SshConnection::connect_chain(
                 &chain,
@@ -1059,6 +1124,7 @@ impl DesktopState {
                 &DesktopNoopPrompter,
             )
             .await?;
+            persist_newly_trusted_hosts(&store_ref, vid, &conn.newly_trusted_hosts, &ui_epoch);
             SftpClient::connect(Arc::new(conn)).await.map_err(anyhow::Error::from)
         })?;
         let initial_remote = rt.block_on(sftp_arc.read_dir("."))?;
@@ -1196,6 +1262,7 @@ impl DesktopState {
             let pane = Arc::new(LiveTerminalPane {
                 pane_id,
                 host_id: Some(hid),
+                quick_connect_target: None,
                 title: host.label.clone(),
                 protocol: host.protocol,
                 group_accent,
@@ -1240,6 +1307,7 @@ impl DesktopState {
         let pane = Arc::new(LiveTerminalPane {
             pane_id,
             host_id: None,
+            quick_connect_target: None,
             title: "Local Shell".to_string(),
             protocol: ProtocolKind::Local,
             group_accent: None,
@@ -1279,6 +1347,7 @@ impl DesktopState {
         store_ref: Arc<Mutex<Option<VaultStore>>>,
     ) {
         let logs_dir = self.paths.logs_dir.clone();
+        let ui_epoch = Arc::clone(&self.ui_epoch);
         self.runtime.spawn(async move {
             match host.protocol {
                 ProtocolKind::Local => {
@@ -1337,6 +1406,7 @@ impl DesktopState {
                     .await
                     {
                         Ok(conn) => {
+                            persist_newly_trusted_hosts(&store_ref, host.vault_id, &conn.newly_trusted_hosts, &ui_epoch);
                             let conn = Arc::new(conn);
                             match bootstrap_mosh(&conn, &eff.mosh).await {
                                 Ok(info) => match MoshSession::connect(info, eff.mosh.predict_mode).await {
@@ -1378,6 +1448,7 @@ impl DesktopState {
                     .await
                     {
                         Ok(conn) => {
+                            persist_newly_trusted_hosts(&store_ref, host.vault_id, &conn.newly_trusted_hosts, &ui_epoch);
                             let conn = Arc::new(conn);
                             match conn.open_shell("xterm-256color", 100, 32, None).await {
                                 Ok(shell) => {
@@ -1434,11 +1505,15 @@ impl DesktopState {
 
         let script = rendered_script.to_string();
         let rt = self.runtime.clone();
+        let store_ref = Arc::clone(&self.store);
+        let ui_epoch = Arc::clone(&self.ui_epoch);
         Ok(rt.block_on(async move {
             let mut handles = Vec::new();
             for (_hid, label, chain) in jobs {
                 let khs_c = Arc::clone(&khs);
                 let cmd = script.clone();
+                let store_c = Arc::clone(&store_ref);
+                let epoch_c = Arc::clone(&ui_epoch);
                 handles.push(tokio::spawn(async move {
                     match SshConnection::connect_chain(
                         &chain,
@@ -1448,7 +1523,9 @@ impl DesktopState {
                     )
                     .await
                     {
-                        Ok(conn) => match conn.exec_command(&cmd, &BTreeMap::new()).await {
+                        Ok(conn) => {
+                            persist_newly_trusted_hosts(&store_c, vid, &conn.newly_trusted_hosts, &epoch_c);
+                            match conn.exec_command(&cmd, &BTreeMap::new()).await {
                             Ok(out) => SnippetExecutionOutcome {
                                 host_label: label,
                                 exit_code: out.exit_code.map(|c| c as i32),
@@ -1463,7 +1540,8 @@ impl DesktopState {
                                 stderr: String::new(),
                                 error: Some(e.to_string()),
                             },
-                        },
+                        }
+                        }
                         Err(e) => SnippetExecutionOutcome {
                             host_label: label,
                             exit_code: None,
@@ -1602,6 +1680,8 @@ impl DesktopState {
         let khs = Arc::new(RwLock::new(store.list_known_hosts(vid)?));
         drop(guard);
 
+        let store_ref = Arc::clone(&self.store);
+        let ui_epoch = Arc::clone(&self.ui_epoch);
         self.runtime.block_on(async move {
             let conn = SshConnection::connect_chain(
                 &chain,
@@ -1610,6 +1690,7 @@ impl DesktopState {
                 &DesktopNoopPrompter,
             )
             .await?;
+            persist_newly_trusted_hosts(&store_ref, vid, &conn.newly_trusted_hosts, &ui_epoch);
             deploy_public_key(&conn, &key.public_key_openssh)
                 .await
                 .map_err(anyhow::Error::from)
@@ -1625,6 +1706,8 @@ impl DesktopState {
         drop(guard);
 
         let tm = Arc::clone(&self.tunnel_manager);
+        let store_ref = Arc::clone(&self.store);
+        let ui_epoch = Arc::clone(&self.ui_epoch);
         let addr = self.runtime.block_on(async move {
             let conn = SshConnection::connect_chain(
                 &chain,
@@ -1633,6 +1716,7 @@ impl DesktopState {
                 &DesktopNoopPrompter,
             )
             .await?;
+            persist_newly_trusted_hosts(&store_ref, vid, &conn.newly_trusted_hosts, &ui_epoch);
             tm.start_tunnel(rule, Arc::new(conn))
                 .await
                 .map_err(anyhow::Error::from)
@@ -2410,6 +2494,40 @@ async fn pump_output(
                 byte_count: rec.bytes_written(),
             });
         }
+    }
+}
+
+fn persist_newly_trusted_hosts(
+    store_ref: &Arc<Mutex<Option<VaultStore>>>,
+    vid: Uuid,
+    newly_trusted: &[KnownHost],
+    ui_epoch: &Arc<AtomicU64>,
+) {
+    if newly_trusted.is_empty() {
+        return;
+    }
+    let Ok(mut guard) = store_ref.lock() else {
+        return;
+    };
+    let Some(store) = guard.as_mut() else {
+        return;
+    };
+    if !store.is_unlocked() {
+        return;
+    }
+    let mut saved = false;
+    for kh in newly_trusted {
+        if let Ok(hlc) = store.next_hlc() {
+            let mut rec = kh.clone();
+            rec.vault_id = vid;
+            rec.updated_hlc = hlc;
+            if store.put_entity(VaultEntity::KnownHost(rec)).is_ok() {
+                saved = true;
+            }
+        }
+    }
+    if saved {
+        ui_epoch.fetch_add(1, Ordering::Release);
     }
 }
 
